@@ -1,0 +1,21 @@
+# Arduino / ESP32 build artifacts
+*.bin
+*.elf
+*.hex
+*.map
+*.o
+*.d
+build/
+.arduino15/
+.vscode/
+.pio/
+
+# Secrets & local config backups
+*config_backup*.json
+*.env
+secrets.h
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
