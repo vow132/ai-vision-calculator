@@ -1,15 +1,38 @@
 #pragma once
 #include <Arduino.h>
 #include "config.h"
+#include "storage.h"
 
 static BatteryStatus readBatteryStatus() {
   BatteryStatus st = { false, 0.0f, -1 };
+
+  // 短脉冲上下拉悬空探测：真悬空引脚会大幅摆动（2500~3100mV），接 100k/100k 分压则摆动很小
+  pinMode(BAT_ADC_PIN, INPUT_PULLDOWN);
+  delayMicroseconds(500);
+  pinMode(BAT_ADC_PIN, INPUT);
+  analogSetPinAttenuation(BAT_ADC_PIN, ADC_11db);
+  uint32_t mvLow = analogReadMilliVolts(BAT_ADC_PIN);
+
+  pinMode(BAT_ADC_PIN, INPUT_PULLUP);
+  delayMicroseconds(500);
+  pinMode(BAT_ADC_PIN, INPUT);
+  analogSetPinAttenuation(BAT_ADC_PIN, ADC_11db);
+  uint32_t mvHigh = analogReadMilliVolts(BAT_ADC_PIN);
+
+  int swing = abs((int)mvHigh - (int)mvLow);
+  if (swing > 900) {
+    return st;
+  }
+  if (swing > 100) {
+    delay(15); // 若并了滤波电容，等待 RC 回稳
+  }
+
   uint32_t mvSum = 0;
   for (int i = 0; i < 8; i++) {
     mvSum += analogReadMilliVolts(BAT_ADC_PIN);
     delayMicroseconds(200);
   }
-  float vBat = (mvSum / 8.0f / 1000.0f) * cfg.batDivider;
+  float vBat = (mvSum / 8.0f / 1000.0f) * snapshotBatDivider();
 
   // 超出正常 1S 锂电池电压区间视为悬空（未焊分压电阻）
   if (vBat < 2.60f || vBat > 4.55f) {

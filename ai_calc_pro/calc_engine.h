@@ -10,17 +10,47 @@ class CalcParser {
 public:
   const char* s;
   int         pos;
+  int         depth;
   bool        syntaxErr;
   bool        mathErr;
   double      lastAns;
 
+  static const int MAX_DEPTH = 32;
+
+  struct DepthScope {
+    int& d;
+    bool ok;
+    explicit DepthScope(int& ref) : d(ref), ok(++ref <= MAX_DEPTH) {}
+    ~DepthScope() { d--; }
+  };
+
   CalcParser(const char* str, double ans)
-      : s(str), pos(0), syntaxErr(false), mathErr(false), lastAns(ans) {}
+      : s(str), pos(0), depth(0), syntaxErr(false), mathErr(false), lastAns(ans) {}
 
   bool hasErr() const { return syntaxErr || mathErr; }
 
   void skipSpaces() {
     while (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n') pos++;
+  }
+
+  static double degSin(double deg) {
+    if (isnan(deg) || isinf(deg)) return NAN;
+    double r = fmod(deg, 360.0);
+    if (r < 0.0) r += 360.0;
+    if (r == 0.0 || r == 180.0) return 0.0;
+    if (r == 90.0)  return 1.0;
+    if (r == 270.0) return -1.0;
+    return sin(r * (3.14159265358979323846 / 180.0));
+  }
+
+  static double degCos(double deg) {
+    if (isnan(deg) || isinf(deg)) return NAN;
+    double r = fmod(deg, 360.0);
+    if (r < 0.0) r += 360.0;
+    if (r == 0.0)   return 1.0;
+    if (r == 90.0 || r == 270.0) return 0.0;
+    if (r == 180.0) return -1.0;
+    return cos(r * (3.14159265358979323846 / 180.0));
   }
 
   // 判断当前位置是否可作为隐式乘法右因子（如 2(3+4)、2pi、3sin30、(1+2)(3+4)）
@@ -39,6 +69,8 @@ public:
   }
 
   double parseExpression() {
+    DepthScope ds(depth);
+    if (!ds.ok) { syntaxErr = true; return 0.0; }
     double v = parseTerm();
     while (!hasErr()) {
       skipSpaces();
@@ -58,8 +90,9 @@ public:
       } else if (s[pos] == '/') {
         pos++;
         double d = parseUnary();
-        if (!hasErr() && fabs(d) < 1e-15) { mathErr = true; return 0.0; }
+        if (!hasErr() && d == 0.0) { mathErr = true; return 0.0; }
         v /= d;
+        if (!hasErr() && (isnan(v) || isinf(v))) { mathErr = true; return 0.0; }
       } else if (startsImplicitFactor()) {
         v *= parsePower();
       } else break;
@@ -69,6 +102,8 @@ public:
 
   // 一元正负号优先级低于乘方：确保 -2^2 = -(2^2) = -4，同时 (-2)^2 = 4、2^-3 = 0.125
   double parseUnary() {
+    DepthScope ds(depth);
+    if (!ds.ok) { syntaxErr = true; return 0.0; }
     skipSpaces();
     if (s[pos] == '+') { pos++; return parseUnary(); }
     if (s[pos] == '-') { pos++; return -parseUnary(); }
@@ -101,6 +136,8 @@ public:
   }
 
   double parseArg() {
+    DepthScope ds(depth);
+    if (!ds.ok) { syntaxErr = true; return 0.0; }
     skipSpaces();
     if (s[pos] == '(') {
       pos++;
@@ -110,7 +147,11 @@ public:
       else syntaxErr = true;
       return v;
     }
-    return parseUnary();
+    double v = parseUnary();
+    while (!hasErr() && startsImplicitFactor()) {
+      v *= parsePower();
+    }
+    return v;
   }
 
   double parsePrimary() {
@@ -124,22 +165,42 @@ public:
       return v;
     }
 
-    const double DEG2RAD = 3.14159265358979323846 / 180.0;
     if (matchWord("sqrt")) {
       double v = parseArg();
       if (!hasErr() && v < 0.0) { mathErr = true; return 0.0; }
       return sqrt(v);
     }
-    if (matchWord("sin")) return sin(parseArg() * DEG2RAD);
-    if (matchWord("cos")) return cos(parseArg() * DEG2RAD);
+    if (matchWord("sin")) {
+      double r = degSin(parseArg());
+      if (!hasErr() && (isnan(r) || isinf(r))) { mathErr = true; return 0.0; }
+      return r;
+    }
+    if (matchWord("cos")) {
+      double r = degCos(parseArg());
+      if (!hasErr() && (isnan(r) || isinf(r))) { mathErr = true; return 0.0; }
+      return r;
+    }
     if (matchWord("tan")) {
       double a = parseArg();
       if (hasErr()) return 0.0;
-      double c = cos(a * DEG2RAD);
-      if (fabs(c) < 1e-12) { mathErr = true; return 0.0; }
-      return sin(a * DEG2RAD) / c;
+      double c = degCos(a);
+      if (isnan(c) || c == 0.0) { mathErr = true; return 0.0; }
+      double r = degSin(a) / c;
+      if (isnan(r) || isinf(r)) { mathErr = true; return 0.0; }
+      return r;
     }
     if (matchWord("log")) {
+      // 支持 log10(...) 函数写法，同时保留 log10 = 1. 与 log100 = 2.
+      int savedPos = pos;
+      if (s[pos] == '1' && s[pos + 1] == '0') {
+        int look = pos + 2;
+        while (s[look] == ' ' || s[look] == '\t' || s[look] == '\r' || s[look] == '\n') look++;
+        if (s[look] == '(') {
+          pos += 2;
+        } else {
+          pos = savedPos;
+        }
+      }
       double v = parseArg();
       if (!hasErr() && v <= 0.0) { mathErr = true; return 0.0; }
       return log10(v);
@@ -152,11 +213,33 @@ public:
     if (matchWord("pi"))  return 3.14159265358979323846;
     if (matchWord("ans")) return lastAns;
 
+    // 显式按十进制扫描数字字面量，防止 strtod 将 0x5 / 0X10 误解析为十六进制
     if ((s[pos] >= '0' && s[pos] <= '9') || s[pos] == '.') {
+      int start = pos;
+      int p = start;
+      bool hasDigits = false;
+      while (s[p] >= '0' && s[p] <= '9') { hasDigits = true; p++; }
+      if (s[p] == '.') {
+        p++;
+        while (s[p] >= '0' && s[p] <= '9') { hasDigits = true; p++; }
+      }
+      if (!hasDigits) { syntaxErr = true; return 0.0; }
+      if (s[p] == 'e' || s[p] == 'E') {
+        p++;
+        if (s[p] == '+' || s[p] == '-') p++;
+        bool hasExpDigits = false;
+        while (s[p] >= '0' && s[p] <= '9') { hasExpDigits = true; p++; }
+        if (!hasExpDigits) { syntaxErr = true; return 0.0; }
+      }
+      int numLen = p - start;
+      if (numLen <= 0 || numLen >= 48) { syntaxErr = true; return 0.0; }
+      char numBuf[48];
+      memcpy(numBuf, s + start, numLen);
+      numBuf[numLen] = '\0';
       char* endPtr = nullptr;
-      double v = strtod(s + pos, &endPtr);
-      if (endPtr == s + pos) { syntaxErr = true; return 0.0; }
-      pos = (int)(endPtr - s);
+      double v = strtod(numBuf, &endPtr);
+      if (endPtr != numBuf + numLen) { syntaxErr = true; return 0.0; }
+      pos = p;
       return v;
     }
 
@@ -172,7 +255,7 @@ static double calcAns    = 0.0;
 
 static String formatCalcNumber(double v) {
   if (isnan(v) || isinf(v)) return "Math ERROR";
-  if (fabs(v) < 1e-12) v = 0.0;
+  if (v == 0.0) return "0."; // 消除 -0. 并保留极小科学计数法数值
   char buf[32];
   snprintf(buf, sizeof(buf), "%.10g", v);
   String out(buf);
@@ -214,7 +297,7 @@ static String calcEvaluateExpr(const String& expr) {
   CalcParser p(clean.c_str(), calcAns);
   double val = p.parseExpression();
   p.skipSpaces();
-  if (p.mathErr) {
+  if (p.mathErr || (!p.syntaxErr && p.s[p.pos] == '\0' && (isnan(val) || isinf(val)))) {
     calcDisp = "Math ERROR";
     return calcDisp;
   }

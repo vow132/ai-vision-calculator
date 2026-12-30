@@ -14,6 +14,7 @@ static WebServer* adminServer   = nullptr;
 static DNSServer  dnsServer;
 static bool       serverRunning = false;
 static String     otaErrorMsg   = "";
+static bool       otaStarted    = false;
 
 // ==================== 手机端管理后台（纯箭头函数 + 模型名内嵌下拉选择 + 无限Token + 实时预览） ====================
 const char ADMIN_HTML[] PROGMEM = R"rawliteral(
@@ -212,6 +213,7 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
   ];
   let modelUseSelect = false;
   let sessionPin = '';
+  let lastSnapUrl = '';
   const escHtml = (s) => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
   const headersWithPin = () => sessionPin ? { 'X-Admin-Pin': sessionPin } : {};
   const tip = (t, ok = true) => {
@@ -314,10 +316,14 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
     highlightPreset(i);
     document.getElementById('prm').value = PRESETS[i];
   };
-  window.unlock = () => {
+  window.unlock = async () => {
     sessionPin = document.getElementById('authPin').value;
     document.getElementById('pinCard').style.display = 'none';
-    loadCfg();
+    const ok = await loadCfg();
+    if (ok) {
+      window.loadLogs();
+      window.loadHist();
+    }
   };
   window.refreshBat = async () => {
     try {
@@ -332,7 +338,11 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
       if (r.status === 401) {
         document.getElementById('pinCard').style.display = 'block';
         tip('此设备已设置管理密码，请先解锁', false);
-        return;
+        return false;
+      }
+      if (!r.ok) {
+        tip('加载配置失败：' + (await r.text()), false);
+        return false;
       }
       const d = await r.json();
       for (let i = 0; i < 3; i++) {
@@ -362,7 +372,11 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
       highlightPreset(d.pidx || 0);
       document.getElementById('batStat').textContent = '电池电量：' + (d.batText || '未接');
       document.getElementById('wifiStat').textContent = d.staIp ? ('已连上路由器/热点: ' + d.staIp) : '当前仅热点模式（保存 Wi-Fi 后双击切 AI 自动联网）';
-    } catch (e) { tip('加载配置失败，请重试', false); }
+      return true;
+    } catch (e) {
+      tip('加载配置失败，请重试', false);
+      return false;
+    }
   };
   const buildForm = (reboot) => {
     pullCurrentApiInputs();
@@ -393,14 +407,25 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
     return p;
   };
   window.save = async (reboot) => {
+    const apSsid = document.getElementById('ap_s').value.trim();
+    const apSsidBytes = new TextEncoder().encode(apSsid).length;
+    if (apSsidBytes === 0 || apSsidBytes > 32) {
+      tip('后台热点名称长度需在 1~32 字节之间', false);
+      return false;
+    }
     const apPass = document.getElementById('ap_p').value;
-    if (apPass.length > 0 && apPass.length < 8) {
-      tip('后台热点密码至少需要 8 位字符', false);
-      return;
+    if (apPass.length > 0 && (apPass.length < 8 || apPass.length > 63)) {
+      tip('后台热点密码长度需在 8~63 位之间', false);
+      return false;
     }
     try {
       const r = await fetch('/api/save', { method: 'POST', headers: headersWithPin(), body: buildForm(reboot) });
       const txt = await r.text();
+      if (r.status === 401) {
+        document.getElementById('pinCard').style.display = 'block';
+        tip('管理密码错误或已失效，请先解锁', false);
+        return false;
+      }
       tip(txt, r.ok);
       if (r.ok) {
         const pn = document.getElementById('pin_new').value;
@@ -420,8 +445,13 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
         }
         document.getElementById('a_key').value = '';
         document.getElementById('a_key').placeholder = apiCache[curApi].hasKey ? '已保存 Key（留空不修改）' : '请输入 sk-...';
+        return true;
       }
-    } catch (e) { tip('保存失败，请检查热点连接', false); }
+      return false;
+    } catch (e) {
+      tip('保存失败，请检查热点连接', false);
+      return false;
+    }
   };
   window.fetchModels = async () => {
     pullCurrentApiInputs();
@@ -433,6 +463,11 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
       p.append('url', apiCache[curApi].url || '');
       p.append('key', apiCache[curApi].key || '');
       const r = await fetch('/api/models', { method: 'POST', headers: headersWithPin(), body: p });
+      if (r.status === 401) {
+        document.getElementById('pinCard').style.display = 'block';
+        out.textContent = '请先输入管理密码解锁';
+        return;
+      }
       if (!r.ok) { out.textContent = '获取失败：' + (await r.text()); return; }
       const list = await r.json();
       apiCache[curApi].models = list;
@@ -446,16 +481,24 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
     const out = document.getElementById('testOut');
     out.textContent = '正在保存并测试当前接口，请等待 3~15 秒...';
     try {
-      await window.save(false);
+      const saved = await window.save(false);
+      if (!saved) {
+        out.textContent = '配置未保存成功，已取消测试';
+        return;
+      }
       const r = await fetch('/api/test', { headers: headersWithPin() });
+      if (r.status === 401) {
+        document.getElementById('pinCard').style.display = 'block';
+        out.textContent = '请先输入管理密码解锁';
+        return;
+      }
       out.textContent = await r.text();
     } catch (e) {
       out.textContent = '请求中断（请检查 Wi-Fi 是否联网）';
     }
   };
-  window.snap = () => {
+  window.snap = async () => {
     const img = document.getElementById('camImg');
-    img.style.display = 'block';
     const q = new URLSearchParams();
     q.set('t', String(Date.now()));
     q.set('cres', document.getElementById('cres').value);
@@ -463,12 +506,34 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
     q.set('vflp', document.getElementById('vflp').checked ? '1' : '0');
     q.set('cont', document.getElementById('cont').value);
     q.set('shrp', document.getElementById('shrp').value);
-    if (sessionPin) q.set('pin', sessionPin);
-    img.src = '/api/snap?' + q.toString();
+    try {
+      const r = await fetch('/api/snap?' + q.toString(), { headers: headersWithPin() });
+      if (r.status === 401) {
+        document.getElementById('pinCard').style.display = 'block';
+        tip('此设备已设置管理密码，请先解锁', false);
+        return;
+      }
+      if (!r.ok) {
+        tip('抓拍预览失败：' + (await r.text()), false);
+        return;
+      }
+      const blob = await r.blob();
+      if (lastSnapUrl) URL.revokeObjectURL(lastSnapUrl);
+      lastSnapUrl = URL.createObjectURL(blob);
+      img.src = lastSnapUrl;
+      img.style.display = 'block';
+    } catch (e) {
+      tip('抓拍预览请求中断，请检查热点连接', false);
+    }
   };
   window.loadLogs = async () => {
     try {
       const r = await fetch('/api/logs', { headers: headersWithPin() });
+      if (r.status === 401) {
+        document.getElementById('pinCard').style.display = 'block';
+        return;
+      }
+      if (!r.ok) { tip('读取日志失败：' + (await r.text()), false); return; }
       const list = await r.json();
       document.getElementById('logBox').textContent = list.length ? list.join('\n') : '暂无日志';
     } catch (e) { tip('读取日志失败', false); }
@@ -476,6 +541,11 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
   window.loadHist = async () => {
     try {
       const r = await fetch('/api/history', { headers: headersWithPin() });
+      if (r.status === 401) {
+        document.getElementById('pinCard').style.display = 'block';
+        return;
+      }
+      if (!r.ok) { tip('读取历史失败：' + (await r.text()), false); return; }
       const list = await r.json();
       const box = document.getElementById('histBox');
       if (!list.length) { box.textContent = '暂无历史记录'; return; }
@@ -485,11 +555,19 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
   window.exportCfg = async () => {
     try {
       const r = await fetch('/api/config', { headers: headersWithPin() });
+      if (r.status === 401) {
+        document.getElementById('pinCard').style.display = 'block';
+        tip('此设备已设置管理密码，请先解锁', false);
+        return;
+      }
+      if (!r.ok) { tip('导出失败：' + (await r.text()), false); return; }
       const blob = new Blob([await r.text()], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
+      a.href = url;
       a.download = 'ai_calc_config_backup.json';
       a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (e) { tip('导出失败', false); }
   };
   window.importCfg = async (ev) => {
@@ -526,32 +604,57 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
     const fd = new FormData();
     fd.append('firmware', f, f.name);
     const xhr = new XMLHttpRequest();
-    xhr.open('POST', '/api/ota' + (sessionPin ? '?pin=' + encodeURIComponent(sessionPin) : ''), true);
+    xhr.open('POST', '/api/ota', true);
+    if (sessionPin) xhr.setRequestHeader('X-Admin-Pin', sessionPin);
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable) st.textContent = '上传刷写中: ' + Math.round(e.loaded * 100 / e.total) + '%';
     };
-    xhr.onload = () => { st.textContent = xhr.responseText; tip(xhr.responseText, xhr.status === 200); };
+    xhr.onload = () => {
+      if (xhr.status === 401) document.getElementById('pinCard').style.display = 'block';
+      st.textContent = xhr.responseText;
+      tip(xhr.responseText, xhr.status === 200);
+    };
     xhr.onerror = () => { st.textContent = '上传中断，请检查热点连接'; };
     xhr.send(fd);
   };
   window.factoryReset = async () => {
     if (!confirm('确定清空全部 Wi-Fi、API Key 与设置并恢复出厂吗？')) return;
-    const r = await fetch('/api/reset', { method: 'POST', headers: headersWithPin() });
-    tip(await r.text(), r.ok);
+    try {
+      const r = await fetch('/api/reset', { method: 'POST', headers: headersWithPin() });
+      if (r.status === 401) {
+        document.getElementById('pinCard').style.display = 'block';
+        tip('管理密码错误，请先解锁', false);
+        return;
+      }
+      tip(await r.text(), r.ok);
+    } catch (e) {
+      tip('请求中断，请检查热点连接', false);
+    }
   };
-  loadCfg();
-  window.loadLogs();
-  window.loadHist();
+  (async () => {
+    const ok = await loadCfg();
+    if (ok) {
+      window.loadLogs();
+      window.loadHist();
+    }
+  })();
 </script>
 </body>
 </html>
 )rawliteral";
 
 // ==================== 管理密码校验（未设 PIN 时放行） ====================
-static bool checkAdminAuth() {
-  if (cfg.adminPin.length() == 0) return true;
+static bool isAdminAuthorized() {
+  bool locked = lockCfg();
+  String pin = cfg.adminPin;
+  unlockCfg(locked);
+  if (pin.length() == 0) return true;
   String supplied = adminServer->hasHeader("X-Admin-Pin") ? adminServer->header("X-Admin-Pin") : adminServer->arg("pin");
-  if (supplied == cfg.adminPin) return true;
+  return supplied == pin;
+}
+
+static bool checkAdminAuth() {
+  if (isAdminAuthorized()) return true;
   adminServer->send(401, "text/plain; charset=utf-8", "管理密码错误");
   return false;
 }
@@ -589,20 +692,37 @@ static void handleApiConfig() {
 static void handleApiSave() {
   touchActivity();
   if (!checkAdminAuth()) return;
+
+  // 先校验热点名与密码长度，避免写入非法参数导致下次无法开启后台热点
+  bool hasApSsid = adminServer->hasArg("ap_s");
+  String newApSsid;
+  if (hasApSsid) {
+    newApSsid = adminServer->arg("ap_s");
+    newApSsid.trim();
+    if (newApSsid.length() == 0 || newApSsid.length() > 32) {
+      adminServer->send(400, "text/plain; charset=utf-8", "后台热点名称长度需在 1~32 字节之间");
+      return;
+    }
+  }
+  bool hasApPass = adminServer->hasArg("ap_p") && adminServer->arg("ap_p").length() > 0;
+  String newApPass;
+  if (hasApPass) {
+    newApPass = adminServer->arg("ap_p");
+    if (newApPass.length() < 8 || newApPass.length() > 63) {
+      adminServer->send(400, "text/plain; charset=utf-8", "后台热点密码长度需在 8~63 位之间");
+      return;
+    }
+  }
+
+  bool locked = lockCfg();
   for (int i = 0; i < MAX_WIFI_SLOTS; i++) {
     String sk = "w_s" + String(i);
     String pk = "w_p" + String(i);
     if (adminServer->hasArg(sk)) { String v = adminServer->arg(sk); v.trim(); cfg.wifiSsid[i] = v; }
     if (adminServer->hasArg(pk) && adminServer->arg(pk).length() > 0) cfg.wifiPass[i] = adminServer->arg(pk);
   }
-  if (adminServer->hasArg("ap_s")) { String v = adminServer->arg("ap_s"); v.trim(); if (v.length() > 0) cfg.apSsid = v; }
-  if (adminServer->hasArg("ap_p") && adminServer->arg("ap_p").length() > 0) {
-    if (adminServer->arg("ap_p").length() < 8) {
-      adminServer->send(400, "text/plain; charset=utf-8", "后台热点密码至少需要 8 位字符");
-      return;
-    }
-    cfg.apPass = adminServer->arg("ap_p");
-  }
+  if (hasApSsid) cfg.apSsid = newApSsid;
+  if (hasApPass) cfg.apPass = newApPass;
   if (adminServer->hasArg("pin_new") && adminServer->arg("pin_new").length() > 0) {
     String np = adminServer->arg("pin_new");
     cfg.adminPin = (np == "CLEAR") ? "" : np;
@@ -635,12 +755,14 @@ static void handleApiSave() {
   if (adminServer->hasArg("oy"))    cfg.dispOffsetY  = constrain(adminServer->arg("oy").toInt(), -30, 30);
   if (adminServer->hasArg("bdiv")) {
     float v = adminServer->arg("bdiv").toFloat();
-    if (v >= 1.50f && v <= 3.00f) cfg.batDivider = v;
+    if (!isnan(v) && v >= 1.50f && v <= 3.00f) cfg.batDivider = v;
   }
+  int activeSlot = cfg.activeApi;
+  unlockCfg(locked);
 
   saveConfig();
   applyCameraParams();
-  logEvent("已保存配置（当前槽位 #" + String(cfg.activeApi + 1) + "）");
+  logEvent("已保存配置（当前槽位 #" + String(activeSlot + 1) + "）");
 
   if (adminServer->hasArg("reboot") && adminServer->arg("reboot") == "1") {
     adminServer->send(200, "text/plain; charset=utf-8", "配置已保存！设备正在重启进入普通计算器模式...");
@@ -657,12 +779,24 @@ static void handleApiModels() {
   if (WiFi.status() != WL_CONNECTED) {
     connectBestWifi(false, currentJobId);
   }
-  int slot = adminServer->hasArg("slot") ? constrain(adminServer->arg("slot").toInt(), 0, MAX_API_SLOTS - 1) : cfg.activeApi;
-  String url = (adminServer->hasArg("url") && adminServer->arg("url").length() > 0) ? adminServer->arg("url") : cfg.apis[slot].url;
-  String key = (adminServer->hasArg("key") && adminServer->arg("key").length() > 0) ? adminServer->arg("key") : cfg.apis[slot].key;
+  if (WiFi.status() != WL_CONNECTED) {
+    adminServer->send(502, "text/plain; charset=utf-8", "未连接外网 Wi-Fi，请先填写 Wi-Fi 并点击底部「仅保存配置」");
+    return;
+  }
+
+  bool locked = lockCfg();
+  int defaultSlot = constrain(cfg.activeApi, 0, MAX_API_SLOTS - 1);
+  int slot = adminServer->hasArg("slot") ? constrain(adminServer->arg("slot").toInt(), 0, MAX_API_SLOTS - 1) : defaultSlot;
+  String fallbackUrl = cfg.apis[slot].url;
+  String fallbackKey = cfg.apis[slot].key;
+  int timeoutSec     = constrain(cfg.timeoutSec, 10, 120);
+  unlockCfg(locked);
+
+  String url = (adminServer->hasArg("url") && adminServer->arg("url").length() > 0) ? adminServer->arg("url") : fallbackUrl;
+  String key = (adminServer->hasArg("key") && adminServer->arg("key").length() > 0) ? adminServer->arg("key") : fallbackKey;
 
   String modelsJson, err;
-  if (fetchModelsFromApi(url, key, modelsJson, err)) {
+  if (fetchModelsFromApi(url, key, timeoutSec, modelsJson, err)) {
     adminServer->send(200, "application/json; charset=utf-8", modelsJson);
   } else {
     adminServer->send(502, "text/plain; charset=utf-8", err);
@@ -675,14 +809,14 @@ static void handleApiTest() {
   if (WiFi.status() != WL_CONNECTED) {
     connectBestWifi(false, currentJobId);
   }
-  ApiProfile& api = activeApiCfg();
-  String tokParam   = cfg.unlimitedTokens ? "" : ",\"max_tokens\":512";
-  String thinkParam = cfg.noCloudThink ? ",\"enable_thinking\":false" : "";
+  AiJobSnapshot snap = snapshotAiJobConfig();
+  String tokParam   = snap.unlimitedTokens ? "" : ",\"max_tokens\":512";
+  String thinkParam = snap.noCloudThink ? ",\"enable_thinking\":false" : "";
   String payload =
-    String("{\"model\":\"") + jsonEscape(api.model) + "\"" + tokParam + thinkParam +
+    String("{\"model\":\"") + jsonEscape(snap.api.model) + "\"" + tokParam + thinkParam +
     ",\"messages\":[{\"role\":\"user\",\"content\":\"回复OK两个字母即可\"}]}";
   String ans, status;
-  bool ok = postToAI(api.url, api.key, payload.c_str(), payload.length(), ans, status, false, currentJobId);
+  bool ok = postToAI(snap.api.url, snap.api.key, payload.c_str(), payload.length(), snap.timeoutSec, snap.hideThink, ans, status, false, currentJobId);
   String res = (ok ? "测试通过！ " : "测试失败：") + status + " | 返回: " + ans;
   logEvent(res);
   adminServer->send(200, "text/plain; charset=utf-8", res);
@@ -695,41 +829,37 @@ static void handleApiSnap() {
     adminServer->send(503, "text/plain; charset=utf-8", "摄像头正忙，请等待 1 秒后再点刷新");
     return;
   }
-  if (!cameraReady && !initCamera()) {
-    adminServer->send(500, "text/plain", "Camera init failed");
+
+  // 仅用局部变量覆盖预览参数，绝不污染全局 cfg
+  CamParamsSnapshot p = snapshotCamParams();
+  if (adminServer->hasArg("cres")) p.camRes    = constrain(adminServer->arg("cres").toInt(), 0, 3);
+  if (adminServer->hasArg("hmir")) p.hmirror   = (adminServer->arg("hmir") == "1");
+  if (adminServer->hasArg("vflp")) p.vflip     = (adminServer->arg("vflp") == "1");
+  if (adminServer->hasArg("cont")) p.contrast  = constrain(adminServer->arg("cont").toInt(), -2, 2);
+  if (adminServer->hasArg("shrp")) p.sharpness = constrain(adminServer->arg("shrp").toInt(), -2, 2);
+
+  uint8_t* jpegBuf = nullptr;
+  size_t   jpegLen = 0;
+  String   err;
+  if (!capturePreviewJpegToPsram(p, &jpegBuf, &jpegLen, err)) {
+    adminServer->send(500, "text/plain; charset=utf-8", err);
     return;
   }
-  // 预览前立即应用当前表单里的镜像/翻转/对比度/锐度，无需先点保存
-  if (adminServer->hasArg("cres")) cfg.camRes    = constrain(adminServer->arg("cres").toInt(), 0, 3);
-  if (adminServer->hasArg("hmir")) cfg.hmirror   = (adminServer->arg("hmir") == "1");
-  if (adminServer->hasArg("vflp")) cfg.vflip     = (adminServer->arg("vflp") == "1");
-  if (adminServer->hasArg("cont")) cfg.contrast  = constrain(adminServer->arg("cont").toInt(), -2, 2);
-  if (adminServer->hasArg("shrp")) cfg.sharpness = constrain(adminServer->arg("shrp").toInt(), -2, 2);
-  applyCameraParams();
 
-  for (int i = 0; i < 2; i++) {
-    camera_fb_t* stale = esp_camera_fb_get();
-    if (stale) esp_camera_fb_return(stale);
-    feedWdtSafe();
-    delay(60);
-  }
-
-  camera_fb_t* fb = esp_camera_fb_get();
-  if (!fb) { adminServer->send(500, "text/plain", "Capture failed"); return; }
-  adminServer->setContentLength(fb->len);
+  adminServer->setContentLength(jpegLen);
   adminServer->send(200, "image/jpeg", "");
   WiFiClient c = adminServer->client();
   size_t sent = 0;
-  while (sent < fb->len && c.connected()) {
+  while (sent < jpegLen && c.connected()) {
     feedWdtSafe();
-    size_t chunk = fb->len - sent;
+    size_t chunk = jpegLen - sent;
     if (chunk > 1024) chunk = 1024;
-    size_t w = c.write(fb->buf + sent, chunk);
+    size_t w = c.write(jpegBuf + sent, chunk);
     if (w == 0) break;
     sent += w;
     delay(1);
   }
-  esp_camera_fb_return(fb);
+  free(jpegBuf);
 }
 
 static void handleApiLogs() {
@@ -755,45 +885,83 @@ static void handleApiReset() {
 
 static void handleOtaUpload() {
   touchActivity();
-  if (cfg.adminPin.length() > 0 && adminServer->arg("pin") != cfg.adminPin) {
-    otaErrorMsg = "未授权：管理密码错误";
-    return;
-  }
   HTTPUpload& upload = adminServer->upload();
   feedWdtSafe();
   if (upload.status == UPLOAD_FILE_START) {
+    if (otaStarted) Update.abort();
+    otaStarted  = false;
     otaErrorMsg = "";
+    if (!isAdminAuthorized()) {
+      otaErrorMsg = "未授权：管理密码错误";
+      return;
+    }
     abortAiFlag = true;
+    currentJobId++;
     int waitMs = 0;
-    while ((aiBusy || wifiConnecting) && waitMs < 1000) { delay(20); waitMs += 20; }
+    while ((aiBusy || wifiConnecting) && waitMs < 3000) {
+      feedWdtSafe();
+      delay(20);
+      waitMs += 20;
+    }
+    if (aiBusy || wifiConnecting) {
+      otaErrorMsg = "后台任务仍在退出中，请稍后重试升级";
+      return;
+    }
     deinitCameraSafe();
     if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
       otaErrorMsg = "分区不支持 OTA（请将 Partition Scheme 改为 16M Flash 3MB APP）";
       Update.printError(Serial);
+    } else {
+      otaStarted = true;
     }
   } else if (upload.status == UPLOAD_FILE_WRITE) {
-    if (otaErrorMsg.length() == 0 && Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
+    if (otaStarted && otaErrorMsg.length() == 0 && Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
       otaErrorMsg = "OTA 写入失败";
       Update.printError(Serial);
+      Update.abort();
+      otaStarted = false;
     }
   } else if (upload.status == UPLOAD_FILE_END) {
-    if (otaErrorMsg.length() == 0 && !Update.end(true)) {
+    if (otaStarted && otaErrorMsg.length() == 0 && !Update.end(true)) {
       otaErrorMsg = "OTA 校验结束失败";
       Update.printError(Serial);
+      Update.abort();
+      otaStarted = false;
     }
   } else if (upload.status == UPLOAD_FILE_ABORTED) {
-    Update.abort();
+    if (otaStarted) Update.abort();
+    otaStarted  = false;
     otaErrorMsg = "固件上传被中途打断，请重新上传";
   }
 }
 
 static void handleOtaFinish() {
-  if (otaErrorMsg.length() == 0 && !Update.hasError()) {
+  if (!checkAdminAuth()) {
+    if (otaStarted) Update.abort();
+    otaStarted  = false;
+    otaErrorMsg = "";
+    return;
+  }
+  if (!otaStarted) {
+    if (otaErrorMsg.length() > 0) {
+      String err = otaErrorMsg;
+      otaErrorMsg = "";
+      adminServer->send(500, "text/plain; charset=utf-8", err);
+    } else {
+      adminServer->send(400, "text/plain; charset=utf-8", "未收到有效固件文件");
+    }
+    return;
+  }
+  if (otaErrorMsg.length() == 0 && !Update.hasError() && Update.isFinished()) {
+    otaStarted = false;
     adminServer->send(200, "text/plain; charset=utf-8", "固件升级成功！设备正在自动重启...");
     delay(600);
     ESP.restart();
   } else {
+    Update.abort();
+    otaStarted = false;
     String err = otaErrorMsg.length() > 0 ? otaErrorMsg : "OTA 失败，请检查分区表设置";
+    otaErrorMsg = "";
     adminServer->send(500, "text/plain; charset=utf-8", err);
   }
 }
@@ -809,10 +977,10 @@ static void stopAdminServer() {
 }
 
 static void startAdminServer() {
-  // 关键修复：先彻底清理旧服务实例，并等 Core0 旧连网任务退出，防止二次进入后台卡死
+  // 关键修复：先彻底清理旧服务实例，并等 Core0 旧任务退出，防止二次进入后台卡死
   stopAdminServer();
   int waitMs = 0;
-  while (wifiConnecting && waitMs < 800) {
+  while ((wifiConnecting || aiBusy) && waitMs < 1500) {
     feedWdtSafe();
     delay(20);
     waitMs += 20;
@@ -824,10 +992,15 @@ static void startAdminServer() {
   delay(150);
   feedWdtSafe();
 
+  bool locked = lockCfg();
+  String apSsid = cfg.apSsid;
+  String apPass = cfg.apPass;
+  unlockCfg(locked);
+
   IPAddress apIp(192, 168, 4, 1);
   IPAddress apMask(255, 255, 255, 0);
   WiFi.softAPConfig(apIp, apIp, apMask);
-  WiFi.softAP(cfg.apSsid.c_str(), cfg.apPass.c_str());
+  WiFi.softAP(apSsid.c_str(), apPass.c_str());
   delay(150);
   feedWdtSafe();
 

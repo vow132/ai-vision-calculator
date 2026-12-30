@@ -101,23 +101,45 @@ struct HistoryItem {
   String answer;
 };
 
+struct AiJobSnapshot {
+  ApiProfile api;
+  int        maxTokens;
+  bool       unlimitedTokens;
+  int        timeoutSec;
+  bool       antiShake;
+  bool       hideThink;
+  bool       noCloudThink;
+  String     systemPrompt;
+};
+
+struct CamParamsSnapshot {
+  int  camRes;
+  bool hmirror;
+  bool vflip;
+  int  contrast;
+  int  sharpness;
+};
+
 // ==================== 全局运行态 ====================
-volatile SystemMode currentMode          = MODE_CALC;
-volatile bool       abortAiFlag          = false;
-volatile bool       aiBusy               = false;
-volatile bool       wifiConnecting       = false;
-volatile bool       needWifiReconnect    = false;
-volatile bool       pendingAdminFallback = false;
-volatile uint32_t   currentJobId         = 0;
+volatile SystemMode    currentMode          = MODE_CALC;
+volatile bool          abortAiFlag          = false;
+volatile bool          aiBusy               = false;
+volatile bool          wifiConnecting       = false;
+volatile bool          needWifiReconnect    = false;
+volatile bool          pendingAdminFallback = false;
+volatile bool          pendingWifiOff       = false;
+volatile uint32_t      currentJobId         = 0;
 
-TaskHandle_t        aiTaskHandle         = nullptr;
-TaskHandle_t        wifiTaskHandle       = nullptr;
-SemaphoreHandle_t   histMutex            = nullptr;
-SemaphoreHandle_t   logMutex             = nullptr;
+TaskHandle_t           aiTaskHandle         = nullptr;
+TaskHandle_t           wifiTaskHandle       = nullptr;
+SemaphoreHandle_t      histMutex            = nullptr;
+SemaphoreHandle_t      logMutex             = nullptr;
+SemaphoreHandle_t      camMutex             = nullptr;
+SemaphoreHandle_t      cfgMutex             = nullptr;
 
-AppConfig           cfg;
-bool                cameraReady          = false;
-unsigned long       lastActivityMs       = 0;
+AppConfig              cfg;
+volatile bool          cameraReady          = false;
+volatile unsigned long lastActivityMs       = 0;
 
 static inline void touchActivity() {
   lastActivityMs = millis();

@@ -33,14 +33,14 @@ void onDisplayShowStatus(const char* msg) {
 static void initWatchdog() {
 #if ESP_IDF_VERSION_MAJOR >= 5
   esp_task_wdt_config_t wdtCfg = {};
-  wdtCfg.timeout_ms     = 15000;
+  wdtCfg.timeout_ms     = 30000;
   wdtCfg.idle_core_mask = 0;
   wdtCfg.trigger_panic  = true;
   if (esp_task_wdt_init(&wdtCfg) == ESP_ERR_INVALID_STATE) {
     esp_task_wdt_reconfigure(&wdtCfg);
   }
 #else
-  esp_task_wdt_init(15, true);
+  esp_task_wdt_init(30, true);
 #endif
   if (esp_task_wdt_status(nullptr) != ESP_OK) {
     esp_task_wdt_add(nullptr);
@@ -58,12 +58,18 @@ static void enterCalcModeInstant(const char* reason) {
   calcClear();
   touchActivity();
 
+  // 最优先刷新伪装画面，绝不等待射频或后台服务清理
+  onDisplayShowCalcZero(reason);
+
   stopAdminServer();
   WiFi.softAPdisconnect(true);
-  WiFi.disconnect(false);
-  WiFi.mode(WIFI_OFF);
+  pendingWifiOff = true;
+  if (!aiBusy && !wifiConnecting) {
+    WiFi.disconnect(false);
+    WiFi.mode(WIFI_OFF);
+    pendingWifiOff = false;
+  }
 
-  onDisplayShowCalcZero(reason);
   logEvent("秒切回普通计算器 (" + String((micros() - t0) / 1000.0f, 2) + "ms): " + reason);
 }
 
@@ -72,11 +78,15 @@ static void enterAdminPortal() {
   abortAiFlag          = true;
   needWifiReconnect    = false;
   pendingAdminFallback = false;
+  pendingWifiOff       = false;
   currentMode          = MODE_ADMIN_PORTAL;
   touchActivity();
 
   startAdminServer();
-  logEvent("已进入管理后台热点: " + cfg.apSsid + " (自动弹窗 / 192.168.4.1)");
+  bool locked = lockCfg();
+  String apName = cfg.apSsid;
+  unlockCfg(locked);
+  logEvent("已进入管理后台热点: " + apName + " (自动弹窗 / 192.168.4.1)");
 }
 
 static void enterAIWorkMode() {
@@ -84,6 +94,7 @@ static void enterAIWorkMode() {
   currentJobId++;
   abortAiFlag          = false;
   pendingAdminFallback = false;
+  pendingWifiOff       = false;
   currentMode          = MODE_AI_WORK;
   needWifiReconnect    = true;
   touchActivity();
@@ -128,7 +139,7 @@ static void pollBootButton() {
     if (digitalRead(BOOT_BTN_PIN) == LOW) {
       bool longTriggered = false;
       while (digitalRead(BOOT_BTN_PIN) == LOW) {
-        esp_task_wdt_reset();
+        feedWdtSafe();
         if (!longTriggered && (millis() - pressStart >= 2500)) {
           longTriggered = true;
           waitingSecondClick = false;
@@ -157,7 +168,7 @@ static void pollBootButton() {
 
 // ==================== 后台调度、90秒自动伪装休眠与安全断电回收 ====================
 static void checkAutoDisguiseAndPower() {
-  if (currentMode == MODE_AI_WORK && needWifiReconnect && !wifiConnecting) {
+  if (currentMode == MODE_AI_WORK && needWifiReconnect && !wifiConnecting && !aiBusy) {
     needWifiReconnect = false;
     wifiConnecting = true;
     uint32_t myJob = currentJobId;
@@ -168,8 +179,16 @@ static void checkAutoDisguiseAndPower() {
     }
   }
 
-  if (currentMode == MODE_CALC && cameraReady && !aiBusy && !wifiConnecting) {
-    deinitCameraSafe();
+  if (currentMode == MODE_CALC && !aiBusy && !wifiConnecting) {
+    if (cameraReady) {
+      deinitCameraSafe();
+    }
+    if (pendingWifiOff) {
+      WiFi.disconnect(false);
+      WiFi.mode(WIFI_OFF);
+      pendingWifiOff = false;
+      logEvent("后台任务已退出，Wi-Fi 射频已安全关闭");
+    }
   }
 
   if (pendingAdminFallback && currentMode == MODE_AI_WORK) {
@@ -178,14 +197,18 @@ static void checkAutoDisguiseAndPower() {
     return;
   }
 
-  if (cfg.sleepSec > 0) {
-    unsigned long idleMs = millis() - lastActivityMs;
+  int sleepSec = snapshotSleepSec();
+  if (sleepSec > 0) {
+    unsigned long lastAct = lastActivityMs;
+    unsigned long now = millis();
+    long diff = (long)(now - lastAct);
+    unsigned long idleMs = (diff > 0) ? (unsigned long)diff : 0UL;
     if (currentMode == MODE_AI_WORK && !aiBusy && !wifiConnecting) {
-      if (idleMs >= (unsigned long)cfg.sleepSec * 1000UL) {
+      if (idleMs >= (unsigned long)sleepSec * 1000UL) {
         enterCalcModeInstant("无操作自动伪装休眠");
       }
     } else if (currentMode == MODE_ADMIN_PORTAL) {
-      unsigned long adminLimit = (unsigned long)max(cfg.sleepSec, 180) * 1000UL;
+      unsigned long adminLimit = (unsigned long)max(sleepSec, 180) * 1000UL;
       if (idleMs >= adminLimit) {
         enterCalcModeInstant("管理后台长时间无操作自动退出");
       }
@@ -202,6 +225,8 @@ void setup() {
 
   histMutex = xSemaphoreCreateMutex();
   logMutex  = xSemaphoreCreateMutex();
+  camMutex  = xSemaphoreCreateMutex();
+  cfgMutex  = xSemaphoreCreateMutex();
   delay(1200);
 
   // 开机按住 BOOT 8 秒可强制恢复出厂设置
@@ -251,7 +276,7 @@ static void pollSerialCalculator() {
 }
 
 void loop() {
-  esp_task_wdt_reset();
+  feedWdtSafe();
   if (currentMode == MODE_ADMIN_PORTAL) {
     serviceAdminServer();
   }
