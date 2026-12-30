@@ -127,13 +127,6 @@ static CamParamsSnapshot snapshotCamParams() {
   return snap;
 }
 
-static int snapshotTimeoutSec() {
-  bool locked = lockCfg();
-  int val = constrain(cfg.timeoutSec, 10, 120);
-  unlockCfg(locked);
-  return val;
-}
-
 static float snapshotBatDivider() {
   bool locked = lockCfg();
   float val = cfg.batDivider;

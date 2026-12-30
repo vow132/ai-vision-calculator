@@ -3,28 +3,41 @@
 #include "config.h"
 #include "storage.h"
 
-static BatteryStatus readBatteryStatus() {
+static bool          batProbeDone   = false;
+static bool          batPinFloating = false;
+static unsigned long lastBatProbeMs = 0;
+
+static BatteryStatus readBatteryStatus(bool forceProbe = false) {
   BatteryStatus st = { false, 0.0f, -1 };
 
-  // 短脉冲上下拉悬空探测：真悬空引脚会大幅摆动（2500~3100mV），接 100k/100k 分压则摆动很小
-  pinMode(BAT_ADC_PIN, INPUT_PULLDOWN);
-  delayMicroseconds(500);
-  pinMode(BAT_ADC_PIN, INPUT);
-  analogSetPinAttenuation(BAT_ADC_PIN, ADC_11db);
-  uint32_t mvLow = analogReadMilliVolts(BAT_ADC_PIN);
+  bool needProbe = !batProbeDone || forceProbe ||
+                   (batPinFloating && (millis() - lastBatProbeMs >= 60000UL));
+  if (needProbe) {
+    // 短脉冲上下拉悬空探测：真悬空引脚会大幅摆动（2500~3100mV），接 100k/100k 分压则摆动很小
+    pinMode(BAT_ADC_PIN, INPUT_PULLDOWN);
+    delayMicroseconds(500);
+    pinMode(BAT_ADC_PIN, INPUT);
+    analogSetPinAttenuation(BAT_ADC_PIN, ADC_11db);
+    uint32_t mvLow = analogReadMilliVolts(BAT_ADC_PIN);
 
-  pinMode(BAT_ADC_PIN, INPUT_PULLUP);
-  delayMicroseconds(500);
-  pinMode(BAT_ADC_PIN, INPUT);
-  analogSetPinAttenuation(BAT_ADC_PIN, ADC_11db);
-  uint32_t mvHigh = analogReadMilliVolts(BAT_ADC_PIN);
+    pinMode(BAT_ADC_PIN, INPUT_PULLUP);
+    delayMicroseconds(500);
+    pinMode(BAT_ADC_PIN, INPUT);
+    analogSetPinAttenuation(BAT_ADC_PIN, ADC_11db);
+    uint32_t mvHigh = analogReadMilliVolts(BAT_ADC_PIN);
 
-  int swing = abs((int)mvHigh - (int)mvLow);
-  if (swing > 900) {
+    int swing = abs((int)mvHigh - (int)mvLow);
+    batProbeDone   = true;
+    lastBatProbeMs = millis();
+    batPinFloating = (swing > 900);
+    if (batPinFloating) {
+      return st;
+    }
+    if (swing > 100) {
+      delay(15); // 若并了滤波电容，等待 RC 回稳
+    }
+  } else if (batPinFloating) {
     return st;
-  }
-  if (swing > 100) {
-    delay(15); // 若并了滤波电容，等待 RC 回稳
   }
 
   uint32_t mvSum = 0;

@@ -37,9 +37,9 @@ public:
     if (isnan(deg) || isinf(deg)) return NAN;
     double r = fmod(deg, 360.0);
     if (r < 0.0) r += 360.0;
-    if (r == 0.0 || r == 180.0) return 0.0;
-    if (r == 90.0)  return 1.0;
-    if (r == 270.0) return -1.0;
+    if (r < 1e-12 || fabs(r - 180.0) < 1e-12 || fabs(r - 360.0) < 1e-12) return 0.0;
+    if (fabs(r - 90.0) < 1e-12)  return 1.0;
+    if (fabs(r - 270.0) < 1e-12) return -1.0;
     return sin(r * (3.14159265358979323846 / 180.0));
   }
 
@@ -47,9 +47,9 @@ public:
     if (isnan(deg) || isinf(deg)) return NAN;
     double r = fmod(deg, 360.0);
     if (r < 0.0) r += 360.0;
-    if (r == 0.0)   return 1.0;
-    if (r == 90.0 || r == 270.0) return 0.0;
-    if (r == 180.0) return -1.0;
+    if (r < 1e-12 || fabs(r - 360.0) < 1e-12) return 1.0;
+    if (fabs(r - 90.0) < 1e-12 || fabs(r - 270.0) < 1e-12) return 0.0;
+    if (fabs(r - 180.0) < 1e-12) return -1.0;
     return cos(r * (3.14159265358979323846 / 180.0));
   }
 
@@ -59,10 +59,8 @@ public:
     char c = s[pos];
     if (c == '(') return true;
     if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
-      // 排除单独用作乘号的 'x' / 'X'
-      if ((c == 'x' || c == 'X') && !((s[pos + 1] >= 'a' && s[pos + 1] <= 'z') || (s[pos + 1] >= 'A' && s[pos + 1] <= 'Z'))) {
-        return false;
-      }
+      // 无条件排除用作乘号的 'x' / 'X'（本引擎无 x 开头函数或常量）
+      if (c == 'x' || c == 'X') return false;
       return true;
     }
     return false;
@@ -239,6 +237,7 @@ public:
       char* endPtr = nullptr;
       double v = strtod(numBuf, &endPtr);
       if (endPtr != numBuf + numLen) { syntaxErr = true; return 0.0; }
+      if (isnan(v) || isinf(v)) { mathErr = true; return 0.0; }
       pos = p;
       return v;
     }
@@ -271,9 +270,14 @@ static void calcClear() {
 }
 
 static void calcBackspace() {
-  if (calcExpr.length() > 0) {
-    calcExpr.remove(calcExpr.length() - 1);
+  // 按 UTF-8 字符边界删除末尾，避免将 × ÷ π √ 等多字节符号删成半截乱码
+  size_t len = calcExpr.length();
+  if (len == 0) return;
+  size_t cut = len - 1;
+  while (cut > 0 && ((unsigned char)calcExpr[cut] & 0xC0) == 0x80) {
+    cut--;
   }
+  calcExpr.remove(cut);
 }
 
 static void calcAppendToken(const String& tok) {

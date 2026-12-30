@@ -413,7 +413,7 @@ static size_t findMessageObject(const char* json, size_t len) {
       size_t strEnd = skipJsonStringRaw(json, len, i);
       size_t after = strEnd;
       skipJsonWs(json, len, after);
-      if (after < len && json[after] == ':' && strEnd - i - 2 == 7 && memcmp(json + i + 1, "message", 7) == 0) {
+      if (after < len && json[after] == ':' && strEnd >= i + 2 && strEnd - i - 2 == 7 && memcmp(json + i + 1, "message", 7) == 0) {
         size_t valPos = after + 1;
         skipJsonWs(json, len, valPos);
         if (valPos < len && json[valPos] == '{') return valPos;
@@ -474,7 +474,10 @@ static bool extractModelsJsonFromBuffer(const char* resp, size_t respLen, String
     return false;
   }
 
-  size_t arrStart = findJsonKeyValue(resp, respLen, 0, respLen, "data", -1);
+  size_t arrStart = findJsonKeyValue(resp, respLen, 0, respLen, "data", 1);
+  if (arrStart == JSON_NOT_FOUND || resp[arrStart] != '[') {
+    arrStart = findJsonKeyValue(resp, respLen, 0, respLen, "data", -1);
+  }
   if (arrStart == JSON_NOT_FOUND || resp[arrStart] != '[') {
     size_t first = 0;
     skipJsonWs(resp, respLen, first);
@@ -699,20 +702,34 @@ static bool httpRequestRaw(const String& method, const String& url, const String
     return false;
   }
 
-  WiFiClient plainClient;
-  WiFiClientSecure tlsClient;
-  plainClient.setTimeout((unsigned long)safeTimeoutSec * 1000UL); // Stream::setTimeout 单位是毫秒
-  tlsClient.setInsecure(); // 开源自托管中转站兼容模式；商用时替换为 setCACert(ROOT_CA)
-  tlsClient.setTimeout(safeTimeoutSec);
-  tlsClient.setHandshakeTimeout(10); // 控制在看门狗阈值内
-  Client* net = isHttps ? (Client*)&tlsClient : (Client*)&plainClient;
+  // 按需堆分配实际用到的客户端，避免栈上同时驻留 WiFiClient 和 WiFiClientSecure 压爆 Core 1 栈
+  WiFiClient*       plainClient = isHttps ? nullptr : new WiFiClient();
+  WiFiClientSecure* tlsClient   = isHttps ? new WiFiClientSecure() : nullptr;
+  Client* net = isHttps ? static_cast<Client*>(tlsClient) : static_cast<Client*>(plainClient);
+  auto cleanupNet = [&]() {
+    if (net) { net->stop(); net = nullptr; }
+    delete plainClient; plainClient = nullptr;
+    delete tlsClient;   tlsClient   = nullptr;
+  };
+  if (!net) {
+    outErr = "网络客户端内存不足";
+    return false;
+  }
+  if (isHttps) {
+    tlsClient->setInsecure(); // 开源自托管中转站兼容模式；商用时替换为 setCACert(ROOT_CA)
+    tlsClient->setTimeout(safeTimeoutSec);
+    tlsClient->setHandshakeTimeout(10); // 控制在看门狗阈值内
+  } else {
+    plainClient->setTimeout((unsigned long)safeTimeoutSec * 1000UL); // Stream::setTimeout 单位是毫秒
+  }
 
   feedWdtSafe();
   if (!net->connect(host.c_str(), port)) {
+    cleanupNet();
     outErr = "无法连接服务器 " + hostPort;
     return false;
   }
-  if (isCancelled()) { net->stop(); outErr = "已中断"; return false; }
+  if (isCancelled()) { cleanupNet(); outErr = "已中断"; return false; }
 
   String reqHeader =
     method + " " + path + " HTTP/1.1\r\n" +
@@ -728,7 +745,7 @@ static bool httpRequestRaw(const String& method, const String& url, const String
   reqHeader += "Connection: close\r\n\r\n";
 
   if (net->write((const uint8_t*)reqHeader.c_str(), reqHeader.length()) != reqHeader.length()) {
-    net->stop();
+    cleanupNet();
     outErr = "请求头发送失败";
     return false;
   }
@@ -736,12 +753,12 @@ static bool httpRequestRaw(const String& method, const String& url, const String
   if (payloadLen > 0 && body != nullptr) {
     size_t sent = 0;
     while (sent < payloadLen) {
-      if (isCancelled()) { net->stop(); outErr = "已中断"; return false; }
+      if (isCancelled()) { cleanupNet(); outErr = "已中断"; return false; }
       feedWdtSafe();
       size_t chunk = payloadLen - sent;
       if (chunk > 1024) chunk = 1024;
       size_t w = net->write((const uint8_t*)(body + sent), chunk);
-      if (w == 0) { outErr = "上传中断"; net->stop(); return false; }
+      if (w == 0) { cleanupNet(); outErr = "上传中断"; return false; }
       sent += w;
       delay(2);
     }
@@ -751,22 +768,26 @@ static bool httpRequestRaw(const String& method, const String& url, const String
   unsigned long waitStart = millis();
   bool cancelled = false;
   if (!readHttpLineSafe(net, outStatusLine, waitStart, totalLimitMs, allowAbort, expectedJob, cancelled)) {
-    net->stop();
+    cleanupNet();
     outErr = cancelled ? "已中断" : "等待服务器超时";
     return false;
   }
   outStatusLine.trim();
 
   bool isChunked = false;
+  bool headersDone = false;
   long contentLength = -1;
   while (millis() - waitStart < totalLimitMs) {
     String line;
     if (!readHttpLineSafe(net, line, waitStart, totalLimitMs, allowAbort, expectedJob, cancelled)) {
-      net->stop();
+      cleanupNet();
       outErr = cancelled ? "已中断" : "读取响应头超时";
       return false;
     }
-    if (line == "\r" || line.length() == 0) break;
+    if (line == "\r" || line.length() == 0) {
+      headersDone = true;
+      break;
+    }
     String lower = line;
     lower.toLowerCase();
     if (lower.startsWith("transfer-encoding:") && lower.indexOf("chunked") >= 0) {
@@ -774,9 +795,19 @@ static bool httpRequestRaw(const String& method, const String& url, const String
     } else if (lower.startsWith("content-length:")) {
       String val = lower.substring(15);
       val.trim();
-      long cl = val.toInt();
-      if (cl >= 0) contentLength = cl;
+      bool allDigits = (val.length() > 0 && val.length() <= 9);
+      for (size_t k = 0; k < val.length() && allDigits; k++) {
+        if (val[k] < '0' || val[k] > '9') allDigits = false;
+      }
+      if (allDigits) {
+        contentLength = val.toInt();
+      }
     }
+  }
+  if (!headersDone) {
+    cleanupNet();
+    outErr = "读取响应头超时";
+    return false;
   }
 
   char* rawBuf = (char*)ps_malloc(maxRespBytes + 1);
@@ -784,19 +815,26 @@ static bool httpRequestRaw(const String& method, const String& url, const String
     rawBuf = (char*)malloc(maxRespBytes + 1);
   }
   if (!rawBuf) {
-    net->stop();
+    cleanupNet();
     outErr = "响应缓冲内存不足";
     return false;
   }
 
   size_t rawLen = 0;
   rawBuf[0] = '\0';
-  unsigned long bodyStart  = millis();
-  unsigned long lastDataMs = bodyStart;
-  unsigned long lastBeat   = bodyStart;
+  unsigned long bodyStart    = millis();
+  unsigned long lastDataMs   = bodyStart;
+  unsigned long lastBeat     = bodyStart;
+  unsigned long bodyHardCap  = totalLimitMs + 30000UL;
+  bool          bodyTimedOut = false;
 
-  while (rawLen < maxRespBytes && (millis() - lastDataMs < totalLimitMs)) {
-    if (isCancelled()) { free(rawBuf); net->stop(); outErr = "已中断"; return false; }
+  while (rawLen < maxRespBytes && !(contentLength == 0)) {
+    unsigned long now = millis();
+    if (now - lastDataMs >= totalLimitMs || now - bodyStart >= bodyHardCap) {
+      bodyTimedOut = true;
+      break;
+    }
+    if (isCancelled()) { free(rawBuf); cleanupNet(); outErr = "已中断"; return false; }
     feedWdtSafe();
 
     int avail = net->available();
@@ -824,7 +862,13 @@ static bool httpRequestRaw(const String& method, const String& url, const String
       delay(10);
     }
   }
-  net->stop();
+  cleanupNet();
+
+  if (bodyTimedOut && rawLen == 0) {
+    free(rawBuf);
+    outErr = "等待响应正文超时";
+    return false;
+  }
 
   if (isChunked && rawLen > 0) {
     rawLen = decodeChunkedInPlace(rawBuf, rawLen);
@@ -851,7 +895,9 @@ static bool postToAI(const String& url, const String& apiKey, const char* body, 
   outAnswer = extractAnswer(respBuf, respLen, hideThink);
   if (outAnswer.length() == 0 && respLen > 0) {
     size_t showLen = respLen > 400 ? 400 : respLen;
-    outAnswer = String(respBuf).substring(0, showLen);
+    outAnswer = "";
+    outAnswer.reserve(showLen + 1);
+    outAnswer.concat(respBuf, showLen);
   }
   free(respBuf);
   return statusLine.indexOf(" 200") >= 0;
@@ -869,7 +915,10 @@ static bool fetchModelsFromApi(const String& chatUrl, const String& apiKey, int 
   }
   if (statusLine.indexOf(" 200") < 0) {
     size_t showLen = respLen > 120 ? 120 : respLen;
-    outErr = statusLine + " | " + String(respBuf).substring(0, showLen);
+    String snippet;
+    snippet.reserve(showLen + 1);
+    snippet.concat(respBuf, showLen);
+    outErr = statusLine + " | " + snippet;
     free(respBuf);
     return false;
   }

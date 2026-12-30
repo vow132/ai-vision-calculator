@@ -18,6 +18,10 @@
 #include "calc_engine.h"
 #include "admin_portal.h"
 
+#ifdef SET_LOOP_TASK_STACK_SIZE
+SET_LOOP_TASK_STACK_SIZE(16 * 1024); // Core 1 后台测试/拉取模型执行 TLS 握手，8KB 默认栈不足
+#endif
+
 // ==================== 显示钩子实现（后续接 2.13 寸墨水屏直接替换这里） ====================
 void onDisplayShowCalcZero(const char* reason) {
   BatteryStatus bat = readBatteryStatus();

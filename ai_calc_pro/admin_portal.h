@@ -579,7 +579,10 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
         if (d['w_s' + i] !== undefined) document.getElementById('w_s' + i).value = d['w_s' + i];
       }
       if (d.apis && d.apis.length === 3) {
-        apiCache = d.apis.map(x => ({ name: x.name || '', url: x.url || '', hasKey: !!x.hasKey, key: x.key || '', model: x.model || '', models: [] }));
+        apiCache = d.apis.map((x, idx) => {
+          const prevHasKey = !!(apiCache[idx] && apiCache[idx].hasKey);
+          return { name: x.name || '', url: x.url || '', hasKey: prevHasKey, key: x.key || '', model: x.model || '', models: [] };
+        });
         pushApiInputs(d.a_act || 0);
       }
       ['mtok','tout','slp','prm','cres','cont','shrp','ox','oy','bdiv'].forEach(k => {
@@ -595,7 +598,11 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
       document.getElementById('ncth').checked = !!d.ncth;
       if (d.pidx !== undefined) highlightPreset(d.pidx);
       tip('配置已导入表单（不含被脱敏的密码/Key），请点保存生效');
-    } catch (e) { tip('JSON 文件格式错误', false); }
+    } catch (e) {
+      tip('JSON 文件格式错误', false);
+    } finally {
+      ev.target.value = '';
+    }
   };
   window.uploadOta = () => {
     const f = document.getElementById('otaFile').files[0];
@@ -673,7 +680,7 @@ static void handleCaptiveRedirect() {
 
 static void handleApiBattery() {
   touchActivity();
-  BatteryStatus b = readBatteryStatus();
+  BatteryStatus b = readBatteryStatus(true);
   String j = "{\"connected\":" + String(b.connected ? "true" : "false") +
              ",\"voltage\":" + String(b.voltage, 2) +
              ",\"percent\":" + String(b.percent) +
@@ -714,12 +721,22 @@ static void handleApiSave() {
     }
   }
 
+  bool wifiChanged = false;
   bool locked = lockCfg();
   for (int i = 0; i < MAX_WIFI_SLOTS; i++) {
     String sk = "w_s" + String(i);
     String pk = "w_p" + String(i);
-    if (adminServer->hasArg(sk)) { String v = adminServer->arg(sk); v.trim(); cfg.wifiSsid[i] = v; }
-    if (adminServer->hasArg(pk) && adminServer->arg(pk).length() > 0) cfg.wifiPass[i] = adminServer->arg(pk);
+    if (adminServer->hasArg(sk)) {
+      String v = adminServer->arg(sk);
+      v.trim();
+      if (v != cfg.wifiSsid[i]) wifiChanged = true;
+      cfg.wifiSsid[i] = v;
+    }
+    if (adminServer->hasArg(pk) && adminServer->arg(pk).length() > 0) {
+      String vp = adminServer->arg(pk);
+      if (vp != cfg.wifiPass[i]) wifiChanged = true;
+      cfg.wifiPass[i] = vp;
+    }
   }
   if (hasApSsid) cfg.apSsid = newApSsid;
   if (hasApPass) cfg.apPass = newApPass;
@@ -762,6 +779,9 @@ static void handleApiSave() {
 
   saveConfig();
   applyCameraParams();
+  if (wifiChanged && WiFi.status() == WL_CONNECTED) {
+    WiFi.disconnect(false); // 仅断开 STA，保持管理热点不断，以便后续测试/拉取模型切换新 Wi-Fi
+  }
   logEvent("已保存配置（当前槽位 #" + String(activeSlot + 1) + "）");
 
   if (adminServer->hasArg("reboot") && adminServer->arg("reboot") == "1") {

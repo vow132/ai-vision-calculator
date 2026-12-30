@@ -145,11 +145,6 @@ static inline void touchActivity() {
   lastActivityMs = millis();
 }
 
-static inline ApiProfile& activeApiCfg() {
-  int idx = constrain(cfg.activeApi, 0, MAX_API_SLOTS - 1);
-  return cfg.apis[idx];
-}
-
 // ==================== 安全喂狗（仅在当前任务已注册 WDT 时喂狗，避免 Core0 报错） ====================
 inline void feedWdtSafe() {
 #if ESP_IDF_VERSION_MAJOR >= 5
