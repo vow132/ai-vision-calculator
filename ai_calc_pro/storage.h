@@ -1,6 +1,7 @@
 #pragma once
 #include <Arduino.h>
 #include <Preferences.h>
+#include <esp_system.h>
 #include "config.h"
 
 static Preferences prefs;
@@ -10,6 +11,109 @@ static int         historyCount = 0;
 static String      logBuf[MAX_LOG_LINES];
 static int         logHead      = 0;
 static int         logCount     = 0;
+
+// ==================== 系统诊断信息（复位原因与内存余量） ====================
+static String getResetReasonText() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:   return "正常上电";
+    case ESP_RST_SW:        return "软件重启";
+    case ESP_RST_PANIC:     return "异常崩溃(Panic)";
+    case ESP_RST_INT_WDT:   return "中断看门狗复位";
+    case ESP_RST_TASK_WDT:  return "任务看门狗复位";
+    case ESP_RST_WDT:       return "硬件看门狗复位";
+    case ESP_RST_DEEPSLEEP: return "深度休眠唤醒";
+    case ESP_RST_BROWNOUT:  return "电池欠压(Brownout)";
+    default:                return "其他复位";
+  }
+}
+
+static String getMemoryDiagText() {
+  uint32_t freeRam   = ESP.getFreeHeap() / 1024U;
+  uint32_t freePsram = ESP.getFreePsram() / 1024U;
+  return "RAM " + String((unsigned)freeRam) + "KB | PSRAM " + String((unsigned)freePsram) + "KB";
+}
+
+// ==================== UTF-8 墨水屏自动换行与分页工具（中英混排不截断半个汉字） ====================
+static int paginateUtf8Text(const String& text, int maxColsPerLine, int maxLinesPerPage,
+                            String* outPages, int maxPages) {
+  if (!outPages || maxColsPerLine < 2 || maxLinesPerPage < 1 || maxPages < 1 || text.length() == 0) {
+    return 0;
+  }
+
+  int pageIdx = -1;
+  int lineInPage = 0;
+  int col = 0;
+  bool needNewPage = true;
+  size_t len = text.length();
+  size_t i = 0;
+
+  while (i < len) {
+    unsigned char b = (unsigned char)text[i];
+    if (b == '\r') {
+      i++;
+      continue;
+    }
+
+    if (b == '\n') {
+      i++;
+      if (needNewPage) continue;
+      lineInPage++;
+      col = 0;
+      if (lineInPage >= maxLinesPerPage) {
+        needNewPage = true;
+      } else {
+        outPages[pageIdx] += '\n';
+      }
+      continue;
+    }
+
+    size_t charBytes = 1;
+    int charWidth = 1;
+    if ((b & 0x80) == 0x00) {
+      charBytes = 1;
+      charWidth = 1;
+    } else if ((b & 0xE0) == 0xC0) {
+      charBytes = (i + 2 <= len) ? 2 : (len - i);
+      charWidth = 1;
+    } else if ((b & 0xF0) == 0xE0) {
+      charBytes = (i + 3 <= len) ? 3 : (len - i);
+      charWidth = 2; // CJK 汉字与全角标点按 2 列宽计
+    } else if ((b & 0xF8) == 0xF0) {
+      charBytes = (i + 4 <= len) ? 4 : (len - i);
+      charWidth = 2;
+    }
+
+    if (needNewPage) {
+      if (pageIdx + 1 >= maxPages) break;
+      pageIdx++;
+      outPages[pageIdx] = "";
+      lineInPage = 0;
+      col = 0;
+      needNewPage = false;
+    }
+
+    if (col + charWidth > maxColsPerLine && col > 0) {
+      lineInPage++;
+      col = 0;
+      if (lineInPage >= maxLinesPerPage) {
+        if (pageIdx + 1 >= maxPages) break;
+        pageIdx++;
+        outPages[pageIdx] = "";
+        lineInPage = 0;
+      } else {
+        outPages[pageIdx] += '\n';
+      }
+    }
+
+    for (size_t k = 0; k < charBytes; k++) {
+      outPages[pageIdx] += text[i + k];
+    }
+    col += charWidth;
+    i += charBytes;
+  }
+
+  return (pageIdx >= 0) ? (pageIdx + 1) : 0;
+}
 
 // ==================== JSON 转义与脱敏 ====================
 static String jsonEscape(const String& s) {
@@ -101,6 +205,7 @@ static AiJobSnapshot snapshotAiJobConfig() {
   snap.antiShake       = cfg.antiShake;
   snap.hideThink       = cfg.hideThink;
   snap.noCloudThink    = cfg.noCloudThink;
+  snap.imgHighDetail   = cfg.imgHighDetail;
   snap.systemPrompt    = cfg.systemPrompt;
   unlockCfg(locked);
   return snap;
@@ -118,11 +223,13 @@ static void snapshotWifiCreds(String ssids[MAX_WIFI_SLOTS], String passes[MAX_WI
 static CamParamsSnapshot snapshotCamParams() {
   CamParamsSnapshot snap;
   bool locked = lockCfg();
-  snap.camRes    = constrain(cfg.camRes, 0, 3);
-  snap.hmirror   = cfg.hmirror;
-  snap.vflip     = cfg.vflip;
-  snap.contrast  = constrain(cfg.contrast, -2, 2);
-  snap.sharpness = constrain(cfg.sharpness, -2, 2);
+  snap.camRes         = constrain(cfg.camRes, 0, 3);
+  snap.camColorMode   = constrain(cfg.camColorMode, 0, 2);
+  snap.camFastShutter = cfg.camFastShutter;
+  snap.hmirror        = cfg.hmirror;
+  snap.vflip          = cfg.vflip;
+  snap.contrast       = constrain(cfg.contrast, -2, 2);
+  snap.sharpness      = constrain(cfg.sharpness, -2, 2);
   unlockCfg(locked);
   return snap;
 }
@@ -138,6 +245,13 @@ static float snapshotBatDivider() {
 static int snapshotSleepSec() {
   bool locked = lockCfg();
   int val = constrain(cfg.sleepSec, 0, 600);
+  unlockCfg(locked);
+  return val;
+}
+
+static int snapshotDeepSleepMin() {
+  bool locked = lockCfg();
+  int val = constrain(cfg.deepSleepMin, 0, 60);
   unlockCfg(locked);
   return val;
 }
@@ -174,12 +288,16 @@ static void loadConfig() {
   cfg.unlimitedTokens = prefs.getBool("utok", false);
   cfg.timeoutSec      = constrain(prefs.getInt("tout", 60), 10, 120);
   cfg.sleepSec        = constrain(prefs.getInt("slp",  90), 0, 600);
+  cfg.deepSleepMin    = constrain(prefs.getInt("dslp", 0), 0, 60);
   cfg.antiShake       = prefs.getBool("ashk", true);
   cfg.hideThink       = prefs.getBool("hthk", true);
   cfg.noCloudThink    = prefs.getBool("ncth", false);
+  cfg.imgHighDetail   = prefs.getBool("ihd",  true);
   cfg.presetIdx       = constrain(prefs.getInt("pidx", 0), 0, 3);
   cfg.systemPrompt    = prefs.getString("prm", PRESET_PROMPTS[0]);
-  cfg.camRes          = constrain(prefs.getInt("cres", 0), 0, 3);
+  cfg.camRes          = constrain(prefs.getInt("cres", 2), 0, 3);   // 新刷机默认 UXGA 1600x1200（兼容旧 NVS）
+  cfg.camColorMode    = constrain(prefs.getInt("ccol", 1), 0, 2);   // 默认低饱和试卷模式
+  cfg.camFastShutter  = prefs.getBool("cfsh", true);                // 默认暗光优先快门防糊
   cfg.hmirror         = prefs.getBool("hmir", true);
   cfg.vflip           = prefs.getBool("vflp", false);
   cfg.contrast        = constrain(prefs.getInt("cont", 1), -2, 2);
@@ -217,12 +335,16 @@ static void saveConfig() {
   prefs.putBool("utok",   snap.unlimitedTokens);
   prefs.putInt("tout",    constrain(snap.timeoutSec, 10, 120));
   prefs.putInt("slp",     constrain(snap.sleepSec, 0, 600));
+  prefs.putInt("dslp",    constrain(snap.deepSleepMin, 0, 60));
   prefs.putBool("ashk",   snap.antiShake);
   prefs.putBool("hthk",   snap.hideThink);
   prefs.putBool("ncth",   snap.noCloudThink);
+  prefs.putBool("ihd",    snap.imgHighDetail);
   prefs.putInt("pidx",    constrain(snap.presetIdx, 0, 3));
   prefs.putString("prm",  snap.systemPrompt);
   prefs.putInt("cres",    constrain(snap.camRes, 0, 3));
+  prefs.putInt("ccol",    constrain(snap.camColorMode, 0, 2));
+  prefs.putBool("cfsh",   snap.camFastShutter);
   prefs.putBool("hmir",   snap.hmirror);
   prefs.putBool("vflp",   snap.vflip);
   prefs.putInt("cont",    constrain(snap.contrast, -2, 2));
@@ -276,12 +398,16 @@ static String buildConfigJson(bool includeSecrets, const String& batText, const 
   j += "\"utok\":" + String(snap.unlimitedTokens ? "true" : "false") + ",";
   j += "\"tout\":" + String(snap.timeoutSec) + ",";
   j += "\"slp\":"  + String(snap.sleepSec) + ",";
+  j += "\"dslp\":" + String(snap.deepSleepMin) + ",";
   j += "\"ashk\":" + String(snap.antiShake ? "true" : "false") + ",";
   j += "\"hthk\":" + String(snap.hideThink ? "true" : "false") + ",";
   j += "\"ncth\":" + String(snap.noCloudThink ? "true" : "false") + ",";
+  j += "\"ihd\":"  + String(snap.imgHighDetail ? "true" : "false") + ",";
   j += "\"pidx\":" + String(snap.presetIdx) + ",";
   j += "\"prm\":\"" + jsonEscape(snap.systemPrompt) + "\",";
   j += "\"cres\":" + String(snap.camRes) + ",";
+  j += "\"ccol\":" + String(snap.camColorMode) + ",";
+  j += "\"cfsh\":" + String(snap.camFastShutter ? "true" : "false") + ",";
   j += "\"hmir\":" + String(snap.hmirror ? "true" : "false") + ",";
   j += "\"vflp\":" + String(snap.vflip ? "true" : "false") + ",";
   j += "\"cont\":" + String(snap.contrast) + ",";
@@ -289,6 +415,9 @@ static String buildConfigJson(bool includeSecrets, const String& batText, const 
   j += "\"ox\":"   + String(snap.dispOffsetX) + ",";
   j += "\"oy\":"   + String(snap.dispOffsetY) + ",";
   j += "\"bdiv\":" + String(snap.batDivider, 2) + ",";
+  j += "\"fwVer\":\"" + jsonEscape(FW_VERSION) + "\",";
+  j += "\"resetReason\":\"" + jsonEscape(getResetReasonText()) + "\",";
+  j += "\"memText\":\"" + jsonEscape(getMemoryDiagText()) + "\",";
   j += "\"batText\":\"" + jsonEscape(batText) + "\",";
   j += "\"staIp\":\"" + jsonEscape(staIp) + "\"";
   j += "}";

@@ -571,31 +571,95 @@ static String deriveModelsUrl(String apiUrl) {
   return apiUrl + "/v1/models";
 }
 
-// ==================== 多 Wi-Fi 自动连接 ====================
+// ==================== 多 Wi-Fi 自动连接（记忆上次成功槽位 + AI模式按信号强度择优） ====================
+static int lastGoodWifiSlot = -1;
+
+static int parseHttpStatusCode(const String& statusLine) {
+  int sp = statusLine.indexOf(' ');
+  if (sp < 0) return 0;
+  size_t i = (size_t)sp + 1;
+  while (i < statusLine.length() && statusLine[i] == ' ') i++;
+  if (i + 2 >= statusLine.length()) return 0;
+  char c0 = statusLine[i], c1 = statusLine[i + 1], c2 = statusLine[i + 2];
+  if (c0 < '0' || c0 > '9' || c1 < '0' || c1 > '9' || c2 < '0' || c2 > '9') return 0;
+  return (c0 - '0') * 100 + (c1 - '0') * 10 + (c2 - '0');
+}
+
 static bool connectBestWifi(bool allowAbort, uint32_t expectedJob) {
   String ssids[MAX_WIFI_SLOTS];
   String passes[MAX_WIFI_SLOTS];
   snapshotWifiCreds(ssids, passes);
 
-  bool anyConfigured = false;
+  int configuredCount = 0;
   for (int i = 0; i < MAX_WIFI_SLOTS; i++) {
-    if (ssids[i].length() > 0) anyConfigured = true;
+    if (ssids[i].length() > 0) configuredCount++;
   }
-  if (!anyConfigured) return false;
+  if (configuredCount == 0) return false;
 
-  if (currentMode == MODE_ADMIN_PORTAL) {
+  bool inAdminPortal = (currentMode == MODE_ADMIN_PORTAL);
+  if (inAdminPortal) {
     WiFi.mode(WIFI_AP_STA);
   } else {
     WiFi.mode(WIFI_STA);
   }
   WiFi.setSleep(false);
 
-  for (int i = 0; i < MAX_WIFI_SLOTS; i++) {
-    if (allowAbort && (abortAiFlag || currentJobId != expectedJob)) return false;
-    if (ssids[i].length() == 0) continue;
+  int order[MAX_WIFI_SLOTS];
+  int orderLen = 0;
+  bool added[MAX_WIFI_SLOTS] = { false, false, false };
 
-    logEvent("尝试连接 Wi-Fi #" + String(i + 1) + ": " + ssids[i]);
-    WiFi.begin(ssids[i].c_str(), passes[i].c_str());
+  // 仅在纯 STA 模式且配置了多个热点时扫描按 RSSI 排序（后台 AP+STA 下禁止扫描，防止踢掉手机热点）
+  if (!inAdminPortal && configuredCount > 1) {
+    feedWdtSafe();
+    int found = WiFi.scanNetworks(false, false, false, 150);
+    if (found > 0) {
+      int bestRssi[MAX_WIFI_SLOTS];
+      for (int i = 0; i < MAX_WIFI_SLOTS; i++) bestRssi[i] = -999;
+      for (int k = 0; k < found; k++) {
+        String s = WiFi.SSID(k);
+        int rssi = WiFi.RSSI(k);
+        for (int i = 0; i < MAX_WIFI_SLOTS; i++) {
+          if (ssids[i].length() > 0 && s == ssids[i] && rssi > bestRssi[i]) {
+            bestRssi[i] = rssi;
+          }
+        }
+      }
+      for (int pick = 0; pick < MAX_WIFI_SLOTS; pick++) {
+        int bestIdx = -1;
+        int topRssi = -999;
+        for (int i = 0; i < MAX_WIFI_SLOTS; i++) {
+          if (!added[i] && bestRssi[i] > topRssi) {
+            topRssi = bestRssi[i];
+            bestIdx = i;
+          }
+        }
+        if (bestIdx < 0) break;
+        order[orderLen++] = bestIdx;
+        added[bestIdx] = true;
+      }
+    }
+    WiFi.scanDelete();
+  }
+
+  // 未被扫描到的槽位（含隐藏 SSID 或 AP+STA 模式）：优先尝试上次成功的槽位
+  if (lastGoodWifiSlot >= 0 && lastGoodWifiSlot < MAX_WIFI_SLOTS &&
+      ssids[lastGoodWifiSlot].length() > 0 && !added[lastGoodWifiSlot]) {
+    order[orderLen++] = lastGoodWifiSlot;
+    added[lastGoodWifiSlot] = true;
+  }
+  for (int i = 0; i < MAX_WIFI_SLOTS; i++) {
+    if (ssids[i].length() > 0 && !added[i]) {
+      order[orderLen++] = i;
+      added[i] = true;
+    }
+  }
+
+  for (int idx = 0; idx < orderLen; idx++) {
+    int slot = order[idx];
+    if (allowAbort && (abortAiFlag || currentJobId != expectedJob)) return false;
+
+    logEvent("尝试连接 Wi-Fi #" + String(slot + 1) + ": " + ssids[slot]);
+    WiFi.begin(ssids[slot].c_str(), passes[slot].c_str());
 
     int tries = 0;
     while (WiFi.status() != WL_CONNECTED && tries < 25) {
@@ -608,6 +672,7 @@ static bool connectBestWifi(bool allowAbort, uint32_t expectedJob) {
       tries++;
     }
     if (WiFi.status() == WL_CONNECTED) {
+      lastGoodWifiSlot = slot;
       logEvent("Wi-Fi 已连接，IP: " + WiFi.localIP().toString());
       return true;
     }
@@ -809,6 +874,9 @@ static bool httpRequestRaw(const String& method, const String& url, const String
     outErr = "读取响应头超时";
     return false;
   }
+  if (isChunked) {
+    contentLength = -1; // RFC 9112：同时存在 Transfer-Encoding: chunked 与 Content-Length 时忽略后者
+  }
 
   char* rawBuf = (char*)ps_malloc(maxRespBytes + 1);
   if (!rawBuf && maxRespBytes <= 16384) {
@@ -881,7 +949,9 @@ static bool httpRequestRaw(const String& method, const String& url, const String
 
 static bool postToAI(const String& url, const String& apiKey, const char* body, size_t payloadLen,
                      int timeoutSec, bool hideThink,
-                     String& outAnswer, String& outStatus, bool allowAbort, uint32_t expectedJob) {
+                     String& outAnswer, String& outStatus, bool allowAbort, uint32_t expectedJob,
+                     int* outHttpCode = nullptr) {
+  if (outHttpCode) *outHttpCode = 0;
   unsigned long t0 = millis();
   String statusLine, err;
   char* respBuf = nullptr;
@@ -890,6 +960,8 @@ static bool postToAI(const String& url, const String& apiKey, const char* body, 
     outStatus = err;
     return false;
   }
+  int httpCode = parseHttpStatusCode(statusLine);
+  if (outHttpCode) *outHttpCode = httpCode;
   float sec = (millis() - t0) / 1000.0f;
   outStatus = statusLine + " (" + String(sec, 1) + "s)";
   outAnswer = extractAnswer(respBuf, respLen, hideThink);
@@ -900,7 +972,7 @@ static bool postToAI(const String& url, const String& apiKey, const char* body, 
     outAnswer.concat(respBuf, showLen);
   }
   free(respBuf);
-  return statusLine.indexOf(" 200") >= 0;
+  return (httpCode >= 200 && httpCode < 300);
 }
 
 // 一键从 OpenAI 兼容 /v1/models 自动获取模型列表（PSRAM 支持最大 128KB 响应与 120 个模型）
@@ -913,7 +985,8 @@ static bool fetchModelsFromApi(const String& chatUrl, const String& apiKey, int 
   if (!httpRequestRaw("GET", modelsUrl, apiKey, nullptr, 0, timeoutSec, statusLine, &respBuf, &respLen, outErr, false, currentJobId, 131072)) {
     return false;
   }
-  if (statusLine.indexOf(" 200") < 0) {
+  int httpCode = parseHttpStatusCode(statusLine);
+  if (httpCode < 200 || httpCode >= 300) {
     size_t showLen = respLen > 120 ? 120 : respLen;
     String snippet;
     snippet.reserve(showLen + 1);
@@ -974,7 +1047,7 @@ static void aiWorkerTask(void* param) {
     ",\"messages\":[{\"role\":\"user\",\"content\":["
     "{\"type\":\"text\",\"text\":\"" + jsonEscape(snap.systemPrompt) + "\"},"
     "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/jpeg;base64,";
-  String suffix = "\"}}]}]}";
+  String suffix = snap.imgHighDetail ? "\",\"detail\":\"high\"}}]}]}" : "\"}}]}]}";
 
   size_t b64Size  = ((jpegLen + 2) / 3) * 4;
   size_t totalLen = prefix.length() + b64Size + suffix.length();
@@ -996,7 +1069,34 @@ static void aiWorkerTask(void* param) {
     logEvent("上传 " + String((unsigned)payloadLen) + "B -> " + snap.api.model);
     onDisplayShowStatus("已上传，等待 AI 思考...");
     String answer, status;
-    bool ok = postToAI(snap.api.url, snap.api.key, body, payloadLen, snap.timeoutSec, snap.hideThink, answer, status, true, myJob);
+    int httpCode = 0;
+    bool ok = postToAI(snap.api.url, snap.api.key, body, payloadLen, snap.timeoutSec, snap.hideThink,
+                       answer, status, true, myJob, &httpCode);
+
+    // 仅对瞬态网络中断 / 429 限流 / 5xx 网关波动复用已有 PSRAM 请求体自动重试 1 次
+    if (!ok && !abortAiFlag && currentJobId == myJob && currentMode == MODE_AI_WORK &&
+        (httpCode == 0 || httpCode == 429 || httpCode >= 500)) {
+      logEvent("首次请求失败(" + status + ")，正在自动重试 1 次...");
+      onDisplayShowStatus("网络波动，正在自动重试...");
+      for (int i = 0; i < 16; i++) {
+        if (abortAiFlag || currentJobId != myJob || currentMode != MODE_AI_WORK) break;
+        feedWdtSafe();
+        delay(50);
+      }
+      if (!abortAiFlag && currentJobId == myJob && currentMode == MODE_AI_WORK) {
+        if (WiFi.status() != WL_CONNECTED) {
+          connectBestWifi(true, myJob);
+        }
+        if (!abortAiFlag && currentJobId == myJob && currentMode == MODE_AI_WORK &&
+            WiFi.status() == WL_CONNECTED) {
+          answer = "";
+          status = "";
+          httpCode = 0;
+          ok = postToAI(snap.api.url, snap.api.key, body, payloadLen, snap.timeoutSec, snap.hideThink,
+                        answer, status, true, myJob, &httpCode);
+        }
+      }
+    }
 
     if (!abortAiFlag && currentJobId == myJob && currentMode == MODE_AI_WORK) {
       touchActivity();
@@ -1004,7 +1104,10 @@ static void aiWorkerTask(void* param) {
       Serial.println("========== AI 回答 ==========");
       Serial.println(answer);
       Serial.println("=============================");
-      if (ok) pushHistory(answer);
+      if (ok) {
+        pushHistory(answer);
+        onDisplayShowAnswer(answer);
+      }
     } else {
       logEvent("已切回计算器或任务过期，结果已静默丢弃");
     }

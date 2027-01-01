@@ -41,10 +41,17 @@ static void applyCameraParamsLocked(const CamParamsSnapshot& p, bool forceFrameS
   s->set_vflip(s, p.vflip ? 1 : 0);
   s->set_contrast(s, constrain(p.contrast, -2, 2));
   s->set_sharpness(s, constrain(p.sharpness, -2, 2));
-  // 针对白纸黑字试卷专项优化：防过曝洗淡、抑制暗光噪点、开启暗角与坏点校正
+
+  // 试卷色彩优化：0=标准彩色 | 1=低饱和试卷(降色噪省体积) | 2=纯黑白试卷(极致清晰度)
+  int cm = constrain(p.camColorMode, 0, 2);
+  if (s->set_special_effect) s->set_special_effect(s, (cm == 2) ? 2 : 0);
+  if (s->set_saturation)     s->set_saturation(s, (cm == 1) ? -2 : 0);
+
+  // 针对白纸黑字试卷专项优化：防过曝洗淡、按需提快门降手抖糊片、开启暗角与坏点校正
   s->set_ae_level(s, -1);
   s->set_aec2(s, 1);
-  s->set_gainceiling(s, GAINCEILING_4X);
+  s->set_gainceiling(s, p.camFastShutter ? GAINCEILING_8X : GAINCEILING_4X);
+  if (s->set_denoise) s->set_denoise(s, p.camFastShutter ? 2 : 0);
   s->set_lenc(s, 1);
   s->set_bpc(s, 1);
   s->set_wpc(s, 1);
@@ -129,7 +136,7 @@ static void deinitCameraSafe() {
   giveCamLock();
 }
 
-// 防抖双帧抓拍：按快门后稳住 350ms，连拍 2 帧并择优保留 JPEG 字节更大/更清晰的那张
+// 防抖三帧抓拍：按快门后稳住 350ms，丢弃 2 帧旧缓冲，连拍 3 帧并择优保留 JPEG 字节更大/更清晰的那张
 static bool captureBestJpegToPsram(uint8_t** outBuf, size_t* outLen, uint32_t myJob, bool antiShake) {
   *outBuf = nullptr;
   *outLen = 0;
@@ -154,75 +161,70 @@ static bool captureBestJpegToPsram(uint8_t** outBuf, size_t* outLen, uint32_t my
     camPreviewDirty = false;
   }
 
-  camera_fb_t* stale = esp_camera_fb_get();
-  if (stale) esp_camera_fb_return(stale);
-  feedWdtSafe();
-  if (abortAiFlag || currentJobId != myJob) {
-    giveCamLock();
-    return false;
-  }
-  delay(60);
-
-  camera_fb_t* fb1 = esp_camera_fb_get();
-  if (!fb1 || fb1->len == 0) {
-    if (fb1) esp_camera_fb_return(fb1);
-    giveCamLock();
-    return false;
-  }
-  size_t len1 = fb1->len;
-  uint8_t* buf1 = (uint8_t*)ps_malloc(len1);
-  if (!buf1) {
-    esp_camera_fb_return(fb1);
-    giveCamLock();
-    return false;
-  }
-  memcpy(buf1, fb1->buf, len1);
-  esp_camera_fb_return(fb1);
-
-  if (!antiShake) {
-    giveCamLock();
-    *outBuf = buf1;
-    *outLen = len1;
-    return true;
-  }
-
-  feedWdtSafe();
-  if (abortAiFlag || currentJobId != myJob) {
-    giveCamLock();
-    free(buf1);
-    return false;
-  }
-  delay(80);
-  camera_fb_t* fb2 = esp_camera_fb_get();
-  if (!fb2 || fb2->len == 0) {
-    if (fb2) esp_camera_fb_return(fb2);
-    giveCamLock();
-    *outBuf = buf1;
-    *outLen = len1;
-    return true;
-  }
-
-  if (fb2->len > len1) {
-    uint8_t* buf2 = (uint8_t*)ps_malloc(fb2->len);
-    if (buf2) {
-      size_t len2 = fb2->len;
-      memcpy(buf2, fb2->buf, len2);
-      esp_camera_fb_return(fb2);
+  // 丢弃 2 帧陈旧缓存，让白纸高反差场景下自动曝光更稳
+  for (int i = 0; i < 2; i++) {
+    if (abortAiFlag || currentJobId != myJob) {
       giveCamLock();
-      free(buf1);
-      logEvent("防抖双帧：选用帧2 (" + String((unsigned)len2) + "B > " + String((unsigned)len1) + "B)");
-      *outBuf = buf2;
-      *outLen = len2;
-      return true;
+      return false;
     }
+    camera_fb_t* stale = esp_camera_fb_get();
+    if (stale) esp_camera_fb_return(stale);
+    feedWdtSafe();
+    delay(40);
   }
 
-  size_t len2 = fb2->len;
-  esp_camera_fb_return(fb2);
+  int totalShots = antiShake ? 3 : 1;
+  uint8_t* bestBuf = nullptr;
+  size_t   bestLen = 0;
+  int      bestIdx = 0;
+  size_t   shotLens[3] = { 0, 0, 0 };
+
+  for (int shot = 0; shot < totalShots; shot++) {
+    if (abortAiFlag || currentJobId != myJob) {
+      giveCamLock();
+      if (bestBuf) free(bestBuf);
+      return false;
+    }
+    feedWdtSafe();
+    if (shot > 0) delay(50);
+
+    camera_fb_t* fb = esp_camera_fb_get();
+    if (!fb || fb->len == 0) {
+      if (fb) esp_camera_fb_return(fb);
+      continue;
+    }
+    size_t curLen = fb->len;
+    shotLens[shot] = curLen;
+
+    if (!bestBuf || curLen > bestLen) {
+      uint8_t* newBuf = (uint8_t*)ps_malloc(curLen);
+      if (newBuf) {
+        memcpy(newBuf, fb->buf, curLen);
+        esp_camera_fb_return(fb);
+        if (bestBuf) free(bestBuf);
+        bestBuf = newBuf;
+        bestLen = curLen;
+        bestIdx = shot + 1;
+        continue;
+      }
+    }
+    esp_camera_fb_return(fb);
+  }
+
   giveCamLock();
-  logEvent("防抖双帧：选用帧1 (" + String((unsigned)len1) + "B >= " + String((unsigned)len2) + "B)");
-  *outBuf = buf1;
-  *outLen = len1;
+
+  if (!bestBuf || bestLen == 0) {
+    if (bestBuf) free(bestBuf);
+    return false;
+  }
+
+  if (antiShake) {
+    logEvent("防抖三帧：选用帧" + String(bestIdx) + " (" + String((unsigned)bestLen) + "B | 对比 " +
+             String((unsigned)shotLens[0]) + "/" + String((unsigned)shotLens[1]) + "/" +
+             String((unsigned)shotLens[2]) + "B)");
+  }
+  *outBuf = bestBuf;
+  *outLen = bestLen;
   return true;
 }
 

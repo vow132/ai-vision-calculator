@@ -3,8 +3,12 @@
 #include <math.h>
 
 // ==================== 本地科学计算器求值引擎（贴合晨光 82MS 规则） ====================
-// 支持：+ - * / ^ 括号 () 隐式乘法(2pi / 2(3+4) / 3sin30)、小数、负号(-2^2=-4)、
-//      sin/cos/tan(角度制 DEG)、sqrt、log(10)、ln、pi、ans，区分 Math ERROR 与 Syntax ERROR
+// 支持：+ - * / ^ 括号 () 隐式乘法(2pi / 2e / 2(3+4) / 3sin30)、小数、负号(-2^2=-4)、
+//      后缀阶乘(!)与百分号(%)、sin/cos/tan/asin/acos/atan(支持 DEG/RAD 切换)、
+//      sqrt、abs、exp、log(10)、ln、pi、e、ans，区分 Math ERROR 与 Syntax ERROR
+
+static constexpr double CALC_PI = 3.14159265358979323846;
+static constexpr double CALC_E  = 2.71828182845904523536;
 
 class CalcParser {
 public:
@@ -14,6 +18,7 @@ public:
   bool        syntaxErr;
   bool        mathErr;
   double      lastAns;
+  bool        degMode;
 
   static const int MAX_DEPTH = 32;
 
@@ -24,8 +29,8 @@ public:
     ~DepthScope() { d--; }
   };
 
-  CalcParser(const char* str, double ans)
-      : s(str), pos(0), depth(0), syntaxErr(false), mathErr(false), lastAns(ans) {}
+  CalcParser(const char* str, double ans, bool deg = true)
+      : s(str), pos(0), depth(0), syntaxErr(false), mathErr(false), lastAns(ans), degMode(deg) {}
 
   bool hasErr() const { return syntaxErr || mathErr; }
 
@@ -40,7 +45,7 @@ public:
     if (r < 1e-12 || fabs(r - 180.0) < 1e-12 || fabs(r - 360.0) < 1e-12) return 0.0;
     if (fabs(r - 90.0) < 1e-12)  return 1.0;
     if (fabs(r - 270.0) < 1e-12) return -1.0;
-    return sin(r * (3.14159265358979323846 / 180.0));
+    return sin(r * (CALC_PI / 180.0));
   }
 
   static double degCos(double deg) {
@@ -50,10 +55,39 @@ public:
     if (r < 1e-12 || fabs(r - 360.0) < 1e-12) return 1.0;
     if (fabs(r - 90.0) < 1e-12 || fabs(r - 270.0) < 1e-12) return 0.0;
     if (fabs(r - 180.0) < 1e-12) return -1.0;
-    return cos(r * (3.14159265358979323846 / 180.0));
+    return cos(r * (CALC_PI / 180.0));
   }
 
-  // 判断当前位置是否可作为隐式乘法右因子（如 2(3+4)、2pi、3sin30、(1+2)(3+4)）
+  static double radSin(double rad) {
+    if (isnan(rad) || isinf(rad)) return NAN;
+    double halfPi = CALC_PI * 0.5;
+    double k = round(rad / halfPi);
+    if (k != 0.0 && fabs(rad - k * halfPi) < 1e-12) {
+      long long q = ((long long)k) % 4;
+      if (q < 0) q += 4;
+      if (q == 0 || q == 2) return 0.0;
+      return (q == 1) ? 1.0 : -1.0;
+    }
+    return sin(rad);
+  }
+
+  static double radCos(double rad) {
+    if (isnan(rad) || isinf(rad)) return NAN;
+    double halfPi = CALC_PI * 0.5;
+    double k = round(rad / halfPi);
+    if (k != 0.0 && fabs(rad - k * halfPi) < 1e-12) {
+      long long q = ((long long)k) % 4;
+      if (q < 0) q += 4;
+      if (q == 1 || q == 3) return 0.0;
+      return (q == 0) ? 1.0 : -1.0;
+    }
+    return cos(rad);
+  }
+
+  double trigSin(double a) const { return degMode ? degSin(a) : radSin(a); }
+  double trigCos(double a) const { return degMode ? degCos(a) : radCos(a); }
+
+  // 判断当前位置是否可作为隐式乘法右因子（如 2(3+4)、2pi、2e、3sin30、(1+2)(3+4)）
   bool startsImplicitFactor() {
     skipSpaces();
     char c = s[pos];
@@ -98,7 +132,7 @@ public:
     return v;
   }
 
-  // 一元正负号优先级低于乘方：确保 -2^2 = -(2^2) = -4，同时 (-2)^2 = 4、2^-3 = 0.125
+  // 一元正负号优先级低于乘方与阶乘：确保 -2^2 = -4、-3! = -6，同时 (-2)^2 = 4、2^-3 = 0.125
   double parseUnary() {
     DepthScope ds(depth);
     if (!ds.ok) { syntaxErr = true; return 0.0; }
@@ -109,17 +143,43 @@ public:
   }
 
   double parsePower() {
-    double base = parsePrimary();
+    double base = parsePostfix();
     skipSpaces();
     if (!hasErr() && s[pos] == '^') {
       pos++;
-      double expv = parseUnary(); // 右结合且允许指数带负号，如 2^-3、2^3^2
+      double expv = parseUnary(); // 右结合且允许指数带负号，如 2^-3、2^3^2、2^3!
       if (hasErr()) return 0.0;
       double res = pow(base, expv);
       if (isnan(res) || isinf(res)) { mathErr = true; return 0.0; }
       return res;
     }
     return base;
+  }
+
+  // 后缀运算符：阶乘 ! (0..170 整数) 与百分号 % (*0.01)
+  double parsePostfix() {
+    double v = parsePrimary();
+    while (!hasErr()) {
+      skipSpaces();
+      if (s[pos] == '!') {
+        pos++;
+        if (isnan(v) || isinf(v) || v < 0.0 || v > 170.0 || fabs(v - round(v)) > 1e-12) {
+          mathErr = true;
+          return 0.0;
+        }
+        int n = (int)round(v);
+        double f = 1.0;
+        for (int i = 2; i <= n; i++) f *= (double)i;
+        if (isnan(f) || isinf(f)) { mathErr = true; return 0.0; }
+        v = f;
+      } else if (s[pos] == '%') {
+        pos++;
+        v *= 0.01;
+      } else {
+        break;
+      }
+    }
+    return v;
   }
 
   bool matchWord(const char* word) {
@@ -168,22 +228,52 @@ public:
       if (!hasErr() && v < 0.0) { mathErr = true; return 0.0; }
       return sqrt(v);
     }
+    if (matchWord("asin")) {
+      double v = parseArg();
+      if (!hasErr() && (isnan(v) || v < -1.0 || v > 1.0)) { mathErr = true; return 0.0; }
+      double r = asin(v);
+      return degMode ? (r * (180.0 / CALC_PI)) : r;
+    }
+    if (matchWord("acos")) {
+      double v = parseArg();
+      if (!hasErr() && (isnan(v) || v < -1.0 || v > 1.0)) { mathErr = true; return 0.0; }
+      double r = acos(v);
+      return degMode ? (r * (180.0 / CALC_PI)) : r;
+    }
+    if (matchWord("atan")) {
+      double v = parseArg();
+      if (!hasErr() && isnan(v)) { mathErr = true; return 0.0; }
+      double r = atan(v);
+      return degMode ? (r * (180.0 / CALC_PI)) : r;
+    }
     if (matchWord("sin")) {
-      double r = degSin(parseArg());
+      double r = trigSin(parseArg());
       if (!hasErr() && (isnan(r) || isinf(r))) { mathErr = true; return 0.0; }
       return r;
     }
     if (matchWord("cos")) {
-      double r = degCos(parseArg());
+      double r = trigCos(parseArg());
       if (!hasErr() && (isnan(r) || isinf(r))) { mathErr = true; return 0.0; }
       return r;
     }
     if (matchWord("tan")) {
       double a = parseArg();
       if (hasErr()) return 0.0;
-      double c = degCos(a);
+      double c = trigCos(a);
       if (isnan(c) || c == 0.0) { mathErr = true; return 0.0; }
-      double r = degSin(a) / c;
+      double r = trigSin(a) / c;
+      if (isnan(r) || isinf(r)) { mathErr = true; return 0.0; }
+      return r;
+    }
+    if (matchWord("abs")) {
+      double v = parseArg();
+      if (hasErr()) return 0.0;
+      return fabs(v);
+    }
+    if (matchWord("exp")) {
+      double v = parseArg();
+      if (hasErr()) return 0.0;
+      double r = exp(v);
       if (isnan(r) || isinf(r)) { mathErr = true; return 0.0; }
       return r;
     }
@@ -208,8 +298,9 @@ public:
       if (!hasErr() && v <= 0.0) { mathErr = true; return 0.0; }
       return log(v);
     }
-    if (matchWord("pi"))  return 3.14159265358979323846;
+    if (matchWord("pi"))  return CALC_PI;
     if (matchWord("ans")) return lastAns;
+    if (matchWord("e"))   return CALC_E;
 
     // 显式按十进制扫描数字字面量，防止 strtod 将 0x5 / 0X10 误解析为十六进制
     if ((s[pos] >= '0' && s[pos] <= '9') || s[pos] == '.') {
@@ -222,12 +313,14 @@ public:
         while (s[p] >= '0' && s[p] <= '9') { hasDigits = true; p++; }
       }
       if (!hasDigits) { syntaxErr = true; return 0.0; }
+      // 仅当 e/E 后紧跟可选正负号与数字时按科学计数法扫描；否则留给隐式乘法（支持 2e / 2e^3 / 2exp(1)）
       if (s[p] == 'e' || s[p] == 'E') {
-        p++;
-        if (s[p] == '+' || s[p] == '-') p++;
-        bool hasExpDigits = false;
-        while (s[p] >= '0' && s[p] <= '9') { hasExpDigits = true; p++; }
-        if (!hasExpDigits) { syntaxErr = true; return 0.0; }
+        int ep = p + 1;
+        if (s[ep] == '+' || s[ep] == '-') ep++;
+        if (s[ep] >= '0' && s[ep] <= '9') {
+          while (s[ep] >= '0' && s[ep] <= '9') ep++;
+          p = ep;
+        }
       }
       int numLen = p - start;
       if (numLen <= 0 || numLen >= 48) { syntaxErr = true; return 0.0; }
@@ -248,9 +341,13 @@ public:
 };
 
 // ==================== 计算器状态管理（供串口/实体键盘/墨水屏统一调用） ====================
-static String calcExpr   = "";
-static String calcDisp   = "0.";
-static double calcAns    = 0.0;
+static String calcExpr    = "";
+static String calcDisp    = "0.";
+static double calcAns     = 0.0;
+static bool   calcDegMode = true;
+
+static void calcSetDegMode(bool deg) { calcDegMode = deg; }
+static bool calcIsDegMode()          { return calcDegMode; }
 
 static String formatCalcNumber(double v) {
   if (isnan(v) || isinf(v)) return "Math ERROR";
@@ -281,7 +378,7 @@ static void calcBackspace() {
 }
 
 static void calcAppendToken(const String& tok) {
-  if (calcExpr.length() < 64) {
+  if (calcExpr.length() < 96) {
     calcExpr += tok;
   }
 }
@@ -298,7 +395,7 @@ static String calcEvaluateExpr(const String& expr) {
   clean.replace("π", "pi");
   clean.replace("√", "sqrt");
 
-  CalcParser p(clean.c_str(), calcAns);
+  CalcParser p(clean.c_str(), calcAns, calcDegMode);
   double val = p.parseExpression();
   p.skipSpaces();
   if (p.mathErr || (!p.syntaxErr && p.s[p.pos] == '\0' && (isnan(val) || isinf(val)))) {

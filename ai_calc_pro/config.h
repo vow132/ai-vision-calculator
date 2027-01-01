@@ -25,6 +25,9 @@
 #define BOOT_BTN_PIN    0   // 裸板测试按键：单击拍照 | 双击0延迟秒切 | 长按2.5s进后台 | 开机按住8s恢复出厂
 #define BAT_ADC_PIN     3   // ADC1_CH2：BAT+ -> 100kΩ -> GPIO3 -> 100kΩ -> GND（未焊电阻自动识别为悬空）
 
+// 固件版本号
+#define FW_VERSION      "v3.3.0"
+
 // 摄像头参数（初始化按最高 QXGA 分配 PSRAM 缓冲，运行时由后台自由切换 XGA/SXGA/UXGA/QXGA）
 #define CAM_XCLK_HZ     10000000
 #define CAM_MAX_FRAME   FRAMESIZE_QXGA  // 2048x1536（OV3660 物理最高，仅用于 PSRAM 缓冲上限分配）
@@ -75,12 +78,16 @@ struct AppConfig {
   bool       unlimitedTokens;   // true = 请求不传 max_tokens，由模型/接口自行决定上限
   int        timeoutSec;
   int        sleepSec;          // 无操作自动伪装回 0. 休眠秒数（默认90，0=关闭）
-  bool       antiShake;         // 防抖双帧拍照开关
+  int        deepSleepMin;      // 计算器空闲深度休眠分钟数（默认0=关闭，1~60=按BOOT唤醒）
+  bool       antiShake;         // 防抖三帧择优拍照开关
   bool       hideThink;         // 仅显示最终答案（隐藏<think>与思考链）
   bool       noCloudThink;      // 请求参数附加 enable_thinking:false（部分模型支持）
+  bool       imgHighDetail;     // image_url 附加 "detail":"high"（小字试卷识别推荐）
   int        presetIdx;         // 0~3
   String     systemPrompt;
   int        camRes;            // 0=XGA(1024x768) 1=SXGA(1280x1024) 2=UXGA(1600x1200) 3=QXGA(2048x1536)
+  int        camColorMode;      // 0=标准彩色 1=低饱和试卷(推荐) 2=纯黑白试卷
+  bool       camFastShutter;    // 暗光优先快门防糊（GAINCEILING_8X + 硬件降噪）
   bool       hmirror;
   bool       vflip;
   int        contrast;
@@ -109,11 +116,14 @@ struct AiJobSnapshot {
   bool       antiShake;
   bool       hideThink;
   bool       noCloudThink;
+  bool       imgHighDetail;
   String     systemPrompt;
 };
 
 struct CamParamsSnapshot {
   int  camRes;
+  int  camColorMode;
+  bool camFastShutter;
   bool hmirror;
   bool vflip;
   int  contrast;
@@ -157,3 +167,4 @@ inline void feedWdtSafe() {
 // ==================== 未来硬件扩展预留钩子 ====================
 void onDisplayShowCalcZero(const char* reason);
 void onDisplayShowStatus(const char* msg);
+void onDisplayShowAnswer(const String& answer);

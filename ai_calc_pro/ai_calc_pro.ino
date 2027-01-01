@@ -1,5 +1,5 @@
 /*
- * AI 全科科学计算器 v3.0（开源多文件完整版）
+ * AI 全科科学计算器 v3.3.0（开源多文件完整版）
  * Arduino IDE 设置：
  *   - Board: ESP32S3 Dev Module
  *   - Port: COM6 (USB-Serial/JTAG)
@@ -10,6 +10,7 @@
  *   - Upload Speed: 115200
  */
 
+#include <esp_sleep.h>
 #include "config.h"
 #include "storage.h"
 #include "battery.h"
@@ -22,6 +23,22 @@
 SET_LOOP_TASK_STACK_SIZE(16 * 1024); // Core 1 后台测试/拉取模型执行 TLS 握手，8KB 默认栈不足
 #endif
 
+static bool lowPowerCpu = false;
+
+static void setCpuHighPerf() {
+  if (lowPowerCpu) {
+    setCpuFrequencyMhz(240);
+    lowPowerCpu = false;
+  }
+}
+
+static void setCpuLowPower() {
+  if (!lowPowerCpu) {
+    setCpuFrequencyMhz(80);
+    lowPowerCpu = true;
+  }
+}
+
 // ==================== 显示钩子实现（后续接 2.13 寸墨水屏直接替换这里） ====================
 void onDisplayShowCalcZero(const char* reason) {
   BatteryStatus bat = readBatteryStatus();
@@ -31,6 +48,13 @@ void onDisplayShowCalcZero(const char* reason) {
 
 void onDisplayShowStatus(const char* msg) {
   Serial.printf("[显示钩子] %s\n", msg);
+}
+
+void onDisplayShowAnswer(const String& answer) {
+  String pages[8];
+  int pageCount = paginateUtf8Text(answer, 20, 6, pages, 8);
+  Serial.printf("[显示钩子] 墨水屏已排版 AI 答案（共 %d 页，首屏 %u 字节）\n",
+                pageCount, pageCount > 0 ? (unsigned)pages[0].length() : 0U);
 }
 
 // ==================== 硬件看门狗初始化（兼容 ESP32 Core 3.x / 4.x） ====================
@@ -78,6 +102,7 @@ static void enterCalcModeInstant(const char* reason) {
 }
 
 static void enterAdminPortal() {
+  setCpuHighPerf();
   currentJobId++;
   abortAiFlag          = true;
   needWifiReconnect    = false;
@@ -94,6 +119,7 @@ static void enterAdminPortal() {
 }
 
 static void enterAIWorkMode() {
+  setCpuHighPerf();
   unsigned long t0 = micros();
   currentJobId++;
   abortAiFlag          = false;
@@ -116,11 +142,12 @@ static bool          waitingSecondClick = false;
 static void handleSingleClick() {
   touchActivity();
   if (currentMode == MODE_AI_WORK) {
+    setCpuHighPerf();
     triggerAsyncCapture();
   } else if (currentMode == MODE_CALC) {
     BatteryStatus bat = readBatteryStatus();
-    Serial.printf("[计算器伪装中] 电量: %s | 双击 BOOT 切 AI | 长按 2.5s 进后台\n",
-                  formatBatteryText(bat).c_str());
+    Serial.printf("[计算器伪装中] 电量: %s | 角度: %s | 双击 BOOT 切 AI | 长按 2.5s 进后台\n",
+                  formatBatteryText(bat).c_str(), calcIsDegMode() ? "DEG" : "RAD");
   }
 }
 
@@ -170,9 +197,10 @@ static void pollBootButton() {
   }
 }
 
-// ==================== 后台调度、90秒自动伪装休眠与安全断电回收 ====================
+// ==================== 后台调度、90秒自动伪装休眠、动态降频与安全断电回收 ====================
 static void checkAutoDisguiseAndPower() {
   if (currentMode == MODE_AI_WORK && needWifiReconnect && !wifiConnecting && !aiBusy) {
+    setCpuHighPerf();
     needWifiReconnect = false;
     wifiConnecting = true;
     uint32_t myJob = currentJobId;
@@ -193,6 +221,10 @@ static void checkAutoDisguiseAndPower() {
       pendingWifiOff = false;
       logEvent("后台任务已退出，Wi-Fi 射频已安全关闭");
     }
+    // 普通计算器空闲且外设全停后自动降频至 80MHz，兼顾约 45% 省电与 USB 串口/按键即时响应
+    if (!serverRunning) {
+      setCpuLowPower();
+    }
   }
 
   if (pendingAdminFallback && currentMode == MODE_AI_WORK) {
@@ -201,12 +233,13 @@ static void checkAutoDisguiseAndPower() {
     return;
   }
 
+  unsigned long lastAct = lastActivityMs;
+  unsigned long now = millis();
+  long diff = (long)(now - lastAct);
+  unsigned long idleMs = (diff > 0) ? (unsigned long)diff : 0UL;
+
   int sleepSec = snapshotSleepSec();
   if (sleepSec > 0) {
-    unsigned long lastAct = lastActivityMs;
-    unsigned long now = millis();
-    long diff = (long)(now - lastAct);
-    unsigned long idleMs = (diff > 0) ? (unsigned long)diff : 0UL;
     if (currentMode == MODE_AI_WORK && !aiBusy && !wifiConnecting) {
       if (idleMs >= (unsigned long)sleepSec * 1000UL) {
         enterCalcModeInstant("无操作自动伪装休眠");
@@ -216,6 +249,18 @@ static void checkAutoDisguiseAndPower() {
       if (idleMs >= adminLimit) {
         enterCalcModeInstant("管理后台长时间无操作自动退出");
       }
+    }
+  }
+
+  // 可选深度休眠（默认关闭 dslp=0，避免裸板 USB 串口测试断开；装电池后可在后台设为 5~30 分钟）
+  int deepMin = snapshotDeepSleepMin();
+  if (deepMin > 0 && currentMode == MODE_CALC && !aiBusy && !wifiConnecting &&
+      !cameraReady && !pendingWifiOff && !serverRunning) {
+    if (idleMs >= (unsigned long)deepMin * 60000UL) {
+      logEvent("计算器长时间空闲，进入深度休眠（按 BOOT 键唤醒）");
+      Serial.flush();
+      esp_sleep_enable_ext0_wakeup((gpio_num_t)BOOT_BTN_PIN, 0);
+      esp_deep_sleep_start();
     }
   }
 }
@@ -248,8 +293,9 @@ void setup() {
   }
 
   initWatchdog();
-  Serial.println("\n===奶龙计算器===");
+  Serial.printf("\n=== 奶龙计算器 %s ===\n", FW_VERSION);
   loadConfig();
+  logEvent("启动完成 " + String(FW_VERSION) + " | 复位原因: " + getResetReasonText() + " | " + getMemoryDiagText());
   touchActivity();
   enterCalcModeInstant("开机默认伪装");
 }
@@ -267,13 +313,20 @@ static void pollSerialCalculator() {
         if (serialLineBuf.equalsIgnoreCase("AC") || serialLineBuf.equalsIgnoreCase("C")) {
           calcClear();
           Serial.println("[计算器] 0.");
+        } else if (serialLineBuf.equalsIgnoreCase("DEG")) {
+          calcSetDegMode(true);
+          Serial.println("[计算器] 已切换角度制 (DEG)");
+        } else if (serialLineBuf.equalsIgnoreCase("RAD")) {
+          calcSetDegMode(false);
+          Serial.println("[计算器] 已切换弧度制 (RAD)");
         } else {
           String res = calcEvaluateExpr(serialLineBuf);
-          Serial.printf("[计算器] %s = %s\n", serialLineBuf.c_str(), res.c_str());
+          Serial.printf("[计算器/%s] %s = %s\n", calcIsDegMode() ? "DEG" : "RAD",
+                        serialLineBuf.c_str(), res.c_str());
         }
       }
       serialLineBuf = "";
-    } else if (serialLineBuf.length() < 80) {
+    } else if (serialLineBuf.length() < 96) {
       serialLineBuf += c;
     }
   }

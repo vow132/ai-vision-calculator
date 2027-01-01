@@ -15,7 +15,7 @@ jobs:
       contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install arduino-cli
         uses: arduino/setup-arduino-cli@v2
@@ -35,7 +35,7 @@ jobs:
             ai_calc_pro
 
       - name: Upload compiled firmware artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: ai_calc_pro-esp32s3-bin
           path: ai_calc_pro/build/esp32.esp32.esp32s3/*.bin
